@@ -259,6 +259,7 @@ ToneBlobAudioProcessorEditor::ToneBlobAudioProcessorEditor(ToneBlobAudioProcesso
     addAndMakeVisible(hScrollBar);
     addAndMakeVisible(vScrollBar);
 
+    loadShortcuts();
     applyTheme();
     rebuildToolCursors();
     setMouseCursor(getActiveToolCursor());
@@ -304,6 +305,46 @@ void ToneBlobAudioProcessorEditor::rebuildToolCursors() {
         const int hx = (tool == ToolMode::Draw) ? 4 : (tool == ToolMode::Zoom) ? 11 : 13;
         const int hy = (tool == ToolMode::Draw) ? 22 : (tool == ToolMode::Zoom) ? 11 : 13;
         toolCursors[i] = juce::MouseCursor(img, hx, hy);
+    }
+    // Crisp Cubase-style closed grabbing-hand (fist) cursor for middle-mouse & Pan dragging
+    {
+        juce::Image fimg(juce::Image::ARGB, size, size, true);
+        juce::Graphics fg(fimg);
+        juce::Path fist;
+        // Rounded closed fist palm + 4 curled fingers
+        fist.startNewSubPath(7.5f, 13.0f);
+        fist.lineTo(7.5f, 11.2f);
+        fist.cubicTo(7.5f, 9.6f, 9.9f, 9.6f, 9.9f, 11.2f);
+        fist.lineTo(9.9f, 10.2f);
+        fist.cubicTo(9.9f, 8.6f, 12.6f, 8.6f, 12.6f, 10.2f);
+        fist.lineTo(12.6f, 9.8f);
+        fist.cubicTo(12.6f, 8.2f, 15.3f, 8.2f, 15.3f, 9.8f);
+        fist.lineTo(15.3f, 10.6f);
+        fist.cubicTo(15.3f, 9.0f, 17.8f, 9.0f, 17.8f, 10.8f);
+        fist.lineTo(17.8f, 15.5f);
+        fist.cubicTo(17.8f, 18.8f, 15.8f, 20.4f, 12.8f, 20.4f);
+        fist.cubicTo(9.5f, 20.4f, 7.2f, 18.5f, 6.2f, 15.2f);
+        fist.cubicTo(5.6f, 13.4f, 6.8f, 12.0f, 7.5f, 13.0f);
+        fist.closeSubPath();
+
+        // White outer halo for crisp legibility on both light & dark canvas
+        fg.setColour(juce::Colours::white.withAlpha(0.96f));
+        fg.strokePath(fist, juce::PathStrokeType(3.1f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+        // Solid white palm fill + dark charcoal outline
+        fg.setColour(juce::Colours::white);
+        fg.fillPath(fist);
+        fg.setColour(juce::Colour(0xff14161b));
+        fg.strokePath(fist, juce::PathStrokeType(1.45f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+        // Curled finger knuckle creases
+        fg.drawLine(9.9f, 11.2f, 9.9f, 14.3f, 1.15f);
+        fg.drawLine(12.6f, 10.2f, 12.6f, 14.1f, 1.15f);
+        fg.drawLine(15.3f, 10.6f, 15.3f, 14.2f, 1.15f);
+        // Thumb tucked across front
+        juce::Path thumb;
+        thumb.startNewSubPath(7.4f, 13.6f);
+        thumb.cubicTo(9.2f, 13.2f, 10.6f, 14.4f, 10.4f, 16.4f);
+        fg.strokePath(thumb, juce::PathStrokeType(1.2f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+        grabbingHandCursor = juce::MouseCursor(fimg, 12, 14);
     }
     toolCursorsReady = true;
 }
@@ -692,15 +733,18 @@ void ToneBlobAudioProcessorEditor::openMenuPopup(int menuIndex) {
         m.addItem(34, "Quantize Time Macro...");
         m.addItem(31, "Note Leveling Macro...");
         m.addItem(32, "Tail Vibrato Generator...");
+        m.addSeparator();
+        m.addItem(35, "Keyboard Shortcuts...");
     } else {
-        m.addItem(40, "MeLuadyne v1.2.3 (ARA2 VST3)", false);
+        m.addItem(40, "MeLuadyne v1.2.4 (ARA2 VST3)", false);
         m.addSeparator();
         m.addItem(41, "Right-click hold + drag: Tool Palette", false);
-        m.addItem(42, "Double-click note: Snap to Scale", false);
+        m.addItem(42, "Double-click note: Snap to Scale / Chromatic", false);
         m.addItem(43, "Double-click empty space: Vocal Play/Stop", false);
-        m.addItem(44, "Ctrl/Cmd + Wheel: Zoom Time", false);
-        m.addItem(45, "Shift + Wheel: Scroll Horizontal", false);
-        m.addItem(46, "Pitch Tool: Drag golden arc to smooth", false);
+        m.addItem(44, "Middle-mouse drag: Pan Canvas (Cubase)", false);
+        m.addItem(45, "Alt + Drag pitch: Free Micro-Pitch", false);
+        m.addItem(46, "Ctrl/Cmd + Wheel: Zoom Time", false);
+        m.addItem(47, "Shift + Wheel: Scroll Horizontal", false);
     }
     m.showMenuAsync(juce::PopupMenu::Options().withTargetComponent(&menuBtns[menuIndex]), [this, params](int res) {
         auto* src = getPrimaryARASource();
@@ -736,7 +780,9 @@ void ToneBlobAudioProcessorEditor::openMenuPopup(int menuIndex) {
                 if (selectedNoteIndices.empty() || selectedNoteIndices.count(static_cast<int>(i)) > 0) {
                     auto& b = src->detectedNotes[i];
                     if (!b.isSibilant)
-                        b.targetMidi = toneblob::OfflinePitchEngine::snapToScale(b.origMidi, params.keyRoot, params.scale);
+                        b.targetMidi = snapToScale
+                            ? toneblob::OfflinePitchEngine::snapToScale(b.origMidi, params.keyRoot, params.scale)
+                            : std::round(b.origMidi);
                 }
             }
             syncNotesToAudio();
@@ -786,45 +832,182 @@ void ToneBlobAudioProcessorEditor::openMenuPopup(int menuIndex) {
         else if (res == 34) openTimeMacroPopup();
         else if (res == 31) openLevelMacroPopup();
         else if (res == 32) openVibratoPopup();
+        else if (res == 35) openShortcutsPanel();
     });
+}
+
+void ToneBlobAudioProcessorEditor::closeAllFloatingPanels() noexcept {
+    pitchPanelOpen = false;
+    activePitchSlider = -1;
+    hoveredPitchBtn = -1;
+    levelPanelOpen = false;
+    activeLevelSlider = -1;
+    hoveredLevelBtn = -1;
+    vibPanelOpen = false;
+    activeVibSlider = -1;
+    hoveredVibBtn = -1;
+    shortcutsPanelOpen = false;
+    capturingToolIdx = -1;
+    hoveredShortcutIdx = -1;
+    hoveredShortcutBtn = -1;
+}
+
+juce::Rectangle<float> ToneBlobAudioProcessorEditor::getShortcutsToggleRect() const noexcept {
+    return { static_cast<float>(getWidth() - 204), 4.0f, 24.0f, 18.0f };
+}
+
+void ToneBlobAudioProcessorEditor::loadShortcuts() {
+    juce::PropertiesFile::Options opts;
+    opts.applicationName = "MeLuadyne";
+    opts.filenameSuffix = ".settings";
+    opts.osxLibrarySubFolder = "Application Support";
+    juce::PropertiesFile pf(opts);
+    const char defaults[14] = { '1', '2', '3', '4', '5', '6', 'h', 'm', '7', 'f', 'a', 'z', 'd', 's' };
+    for (int i = 0; i < 14; ++i) {
+        const auto s = pf.getValue("toolKey_" + juce::String(i), juce::String::charToString(defaults[i]));
+        const char ch = s.isNotEmpty() ? static_cast<char>(juce::CharacterFunctions::toLowerCase(s[0])) : defaults[i];
+        const bool valid = (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9');
+        toolKeys[i] = valid ? ch : defaults[i];
+    }
+}
+
+void ToneBlobAudioProcessorEditor::saveShortcuts() const {
+    juce::PropertiesFile::Options opts;
+    opts.applicationName = "MeLuadyne";
+    opts.filenameSuffix = ".settings";
+    opts.osxLibrarySubFolder = "Application Support";
+    juce::PropertiesFile pf(opts);
+    for (int i = 0; i < 14; ++i) {
+        pf.setValue("toolKey_" + juce::String(i), juce::String::charToString(toolKeys[i]));
+    }
+    pf.saveIfNeeded();
+}
+
+void ToneBlobAudioProcessorEditor::resetShortcuts() {
+    const char defaults[14] = { '1', '2', '3', '4', '5', '6', 'h', 'm', '7', 'f', 'a', 'z', 'd', 's' };
+    for (int i = 0; i < 14; ++i) toolKeys[i] = defaults[i];
+    saveShortcuts();
+    capturingToolIdx = -1;
+    repaint();
+}
+
+void ToneBlobAudioProcessorEditor::openShortcutsPanel() {
+    const bool wasOpen = shortcutsPanelOpen;
+    closeAllFloatingPanels();
+    shortcutsPanelOpen = !wasOpen;
+    repaint();
+}
+
+juce::Rectangle<float> ToneBlobAudioProcessorEditor::getPitchPanelBounds() const noexcept {
+    constexpr float kW = 296.0f;
+    constexpr float kH = 224.0f;
+    const auto anchor = getMacroBtnRect(0);
+    const float px = std::clamp(anchor.getRight() - kW, 8.0f, std::max(8.0f, static_cast<float>(getWidth()) - kW - 8.0f));
+    const float py = std::clamp(kMenuBarH + kToolbarH + 6.0f, 8.0f, std::max(8.0f, static_cast<float>(getHeight()) - kH - 8.0f));
+    return { px, py, kW, kH };
+}
+
+juce::Rectangle<float> ToneBlobAudioProcessorEditor::getPitchSliderRect(int index) const noexcept {
+    const auto p = getPitchPanelBounds();
+    const float lx = p.getX() + 16.0f;
+    const float fw = p.getWidth() - 32.0f;
+    return { lx, p.getY() + 68.0f + static_cast<float>(index) * 52.0f, fw, 18.0f };
+}
+
+juce::Rectangle<float> ToneBlobAudioProcessorEditor::getPitchFooterBtnRect(int index) const noexcept {
+    const auto p = getPitchPanelBounds();
+    const float by = p.getBottom() - 46.0f;
+    if (index == 0) return { p.getRight() - 150.0f, by, 58.0f, 32.0f }; // Đóng
+    return { p.getRight() - 86.0f, by, 70.0f, 32.0f }; // Áp dụng
+}
+
+void ToneBlobAudioProcessorEditor::applyPitchMacro() {
+    auto* src = getPrimaryARASource();
+    if (!src || src->detectedNotes.empty()) return;
+    const auto params = audioProcessor.readPitchParams();
+    pushUndo();
+    const float cAmt = std::clamp(pitchMacroCenter / 100.0f, 0.0f, 1.0f);
+    const float targetDriftPct = std::clamp(100.0f - pitchMacroDrift, 0.0f, 100.0f);
+    for (size_t i = 0; i < src->detectedNotes.size(); ++i) {
+        if (!selectedNoteIndices.empty() && selectedNoteIndices.count(static_cast<int>(i)) == 0) continue;
+        auto& b = src->detectedNotes[i];
+        if (b.isSibilant) continue;
+        const float target = snapToScale
+            ? toneblob::OfflinePitchEngine::snapToScale(b.origMidi, params.keyRoot, params.scale)
+            : std::round(b.origMidi);
+        b.targetMidi = b.origMidi + (target - b.origMidi) * cAmt;
+        b.driftPct = targetDriftPct;
+    }
+    syncNotesToAudio();
+    repaint();
+}
+
+void ToneBlobAudioProcessorEditor::paintPitchMacroPanel(juce::Graphics& g, int selectedCount) const {
+    const auto p = getPitchPanelBounds();
+    g.setColour(juce::Colour(0x78000000));
+    g.fillRoundedRectangle(p.translated(0.0f, 6.0f), 8.0f);
+    g.setColour(juce::Colour(0xff1c1f26));
+    g.fillRoundedRectangle(p, 7.0f);
+    g.setColour(juce::Colour(0xff353944));
+    g.drawRoundedRectangle(p, 7.0f, 1.0f);
+
+    g.setColour(juce::Colours::white);
+    g.setFont(juce::Font(13.0f, juce::Font::bold));
+    g.drawText("Correct Pitch Macro", static_cast<int>(p.getX() + 16.0f), static_cast<int>(p.getY() + 12.0f), 200, 22, juce::Justification::centredLeft);
+    g.setColour(juce::Colour(0xff9aa0ad));
+    g.setFont(juce::Font(11.5f, juce::Font::plain));
+    g.drawText(juce::String(std::max(1, selectedCount)) + juce::String::fromUTF8(" n\u1ed1t"),
+               static_cast<int>(p.getRight() - 68.0f), static_cast<int>(p.getY() + 12.0f), 52, 22, juce::Justification::centredRight);
+
+    auto drawSlider = [&](int idx, const char* label, float valPct) {
+        const auto srRect = getPitchSliderRect(idx);
+        g.setFont(juce::Font(11.5f, juce::Font::plain));
+        g.setColour(juce::Colour(0xffb8becb));
+        g.drawText(label, static_cast<int>(srRect.getX()), static_cast<int>(srRect.getY() - 21.0f), 180, 18, juce::Justification::centredLeft);
+        g.setColour(juce::Colours::white);
+        g.setFont(juce::Font(11.5f, juce::Font::bold));
+        g.drawText(juce::String(static_cast<int>(std::round(valPct))) + "%",
+                   static_cast<int>(srRect.getRight() - 60.0f), static_cast<int>(srRect.getY() - 21.0f), 60, 18, juce::Justification::centredRight);
+        const float cy = srRect.getCentreY();
+        const float tx1 = srRect.getX() + 5.0f;
+        const float tx2 = srRect.getRight() - 5.0f;
+        g.setColour(juce::Colour(0xff3c414d));
+        g.fillRoundedRectangle(tx1, cy - 2.0f, tx2 - tx1, 4.0f, 2.0f);
+        const float thumbX = tx1 + std::clamp(valPct / 100.0f, 0.0f, 1.0f) * (tx2 - tx1);
+        g.setColour(activePitchSlider == idx ? juce::Colour(0xffff9a47) : juce::Colour(0xffe67e32));
+        g.fillEllipse(thumbX - 6.0f, cy - 6.0f, 12.0f, 12.0f);
+        g.setColour(juce::Colour(0xff1c1f26));
+        g.drawEllipse(thumbX - 6.0f, cy - 6.0f, 12.0f, 12.0f, 1.0f);
+    };
+    drawSlider(0, "Pitch Center", pitchMacroCenter);
+    drawSlider(1, "Pitch Drift", pitchMacroDrift);
+
+    const auto bClose = getPitchFooterBtnRect(0);
+    if (hoveredPitchBtn == 0) {
+        g.setColour(juce::Colour(0xff2c303a));
+        g.fillRoundedRectangle(bClose, 4.0f);
+    }
+    g.setColour(juce::Colour(0xffb8becb));
+    g.setFont(juce::Font(12.0f, juce::Font::plain));
+    g.drawText(juce::String::fromUTF8("\u0110\u00f3ng"), bClose.toNearestInt(), juce::Justification::centred);
+
+    const auto bApply = getPitchFooterBtnRect(1);
+    g.setColour(hoveredPitchBtn == 1 ? juce::Colour(0xfff28c3f) : juce::Colour(0xffe67e32));
+    g.fillRoundedRectangle(bApply, 4.0f);
+    g.setColour(juce::Colour(0xff14161c));
+    g.setFont(juce::Font(12.0f, juce::Font::bold));
+    g.drawText(juce::String::fromUTF8("\u00c1p d\u1ee5ng"), bApply.toNearestInt(), juce::Justification::centred);
 }
 
 void ToneBlobAudioProcessorEditor::openPitchMacroPopup() {
-    juce::PopupMenu m;
-    m.addSectionHeader("Correct Pitch Macro");
-    m.addItem(1, "Center 50% (Gentle)");
-    m.addItem(2, "Center 85% (Natural Studio)");
-    m.addItem(3, "Center 100% (Hard Snap to Scale)");
-    m.addSeparator();
-    m.addItem(4, "Reduce Drift 50%");
-    m.addItem(5, "Flatten Drift 0%");
-    m.addItem(6, "Center 85% + Drift 35% (Recommended)");
-    const auto r = getMacroBtnRect(0).toNearestInt();
-    m.showMenuAsync(juce::PopupMenu::Options().withTargetScreenArea(localAreaToGlobal(r)), [this](int res) {
-        auto* src = getPrimaryARASource();
-        if (!src || res == 0) return;
-        const auto params = audioProcessor.readPitchParams();
-        pushUndo();
-        for (size_t i = 0; i < src->detectedNotes.size(); ++i) {
-            if (!selectedNoteIndices.empty() && selectedNoteIndices.count(static_cast<int>(i)) == 0) continue;
-            auto& b = src->detectedNotes[i];
-            if (b.isSibilant) continue;
-            const float target = snapToScale
-                ? toneblob::OfflinePitchEngine::snapToScale(b.origMidi, params.keyRoot, params.scale)
-                : std::round(b.origMidi);
-            if (res == 1) b.targetMidi = b.origMidi + (target - b.origMidi) * 0.50f;
-            else if (res == 2) b.targetMidi = b.origMidi + (target - b.origMidi) * 0.85f;
-            else if (res == 3) b.targetMidi = target;
-            else if (res == 4) b.driftPct = 50.0f;
-            else if (res == 5) b.driftPct = 0.0f;
-            else if (res == 6) { b.targetMidi = b.origMidi + (target - b.origMidi) * 0.85f; b.driftPct = 35.0f; }
-        }
-        syncNotesToAudio();
-        repaint();
-    });
+    const bool wasOpen = pitchPanelOpen;
+    closeAllFloatingPanels();
+    pitchPanelOpen = !wasOpen;
+    repaint();
 }
 
 void ToneBlobAudioProcessorEditor::openTimeMacroPopup() {
+    closeAllFloatingPanels();
     juce::PopupMenu m;
     m.addSectionHeader("Quantize Time Macro (1/8 Grid)");
     m.addItem(1, "Intensity 50% (Natural)");
@@ -860,68 +1043,247 @@ void ToneBlobAudioProcessorEditor::openTimeMacroPopup() {
     });
 }
 
+juce::Rectangle<float> ToneBlobAudioProcessorEditor::getLevelPanelBounds() const noexcept {
+    constexpr float kW = 318.0f;
+    constexpr float kH = 284.0f;
+    const auto anchor = getMacroBtnRect(2);
+    const float px = std::clamp(anchor.getRight() - kW, 8.0f, std::max(8.0f, static_cast<float>(getWidth()) - kW - 8.0f));
+    const float py = std::clamp(kMenuBarH + kToolbarH + 6.0f, 8.0f, std::max(8.0f, static_cast<float>(getHeight()) - kH - 8.0f));
+    return { px, py, kW, kH };
+}
+
+juce::Rectangle<float> ToneBlobAudioProcessorEditor::getLevelSliderRect(int index) const noexcept {
+    const auto p = getLevelPanelBounds();
+    const float lx = p.getX() + 16.0f;
+    const float fw = p.getWidth() - 32.0f;
+    if (index == 0) return { lx, p.getY() + 68.0f, fw, 18.0f };
+    if (index == 1) return { lx, p.getY() + 120.0f, fw, 18.0f };
+    return { lx, p.getY() + 186.0f, fw, 18.0f };
+}
+
+juce::Rectangle<float> ToneBlobAudioProcessorEditor::getLevelFooterBtnRect(int index) const noexcept {
+    const auto p = getLevelPanelBounds();
+    const float by = p.getBottom() - 46.0f;
+    if (index == 0) return { p.getRight() - 150.0f, by, 58.0f, 32.0f }; // Đóng
+    return { p.getRight() - 86.0f, by, 70.0f, 32.0f }; // Áp dụng
+}
+
+void ToneBlobAudioProcessorEditor::applyLevelMacro() {
+    auto* src = getPrimaryARASource();
+    if (!src || src->detectedNotes.empty()) return;
+    pushUndo();
+    float avgAmp = 0.0f;
+    int cnt = 0;
+    for (const auto& b : src->detectedNotes) {
+        if (b.isSibilant || b.envPeaks.empty()) continue;
+        float s = 0.0f; for (float pk : b.envPeaks) s += pk;
+        avgAmp += s / static_cast<float>(b.envPeaks.size()); cnt++;
+    }
+    avgAmp = cnt > 0 ? std::max(0.05f, avgAmp / static_cast<float>(cnt)) : 0.5f;
+    const float qAmt = std::clamp(lvlSoftBoostPct / 100.0f, 0.0f, 1.0f);
+    const float lAmt = std::clamp(lvlLoudCutPct / 100.0f, 0.0f, 1.0f);
+    for (size_t i = 0; i < src->detectedNotes.size(); ++i) {
+        if (!selectedNoteIndices.empty() && selectedNoteIndices.count(static_cast<int>(i)) == 0) continue;
+        auto& b = src->detectedNotes[i];
+        if (b.isSibilant) {
+            b.gainDb = std::clamp(lvlSibilantDb, -18.0f, 12.0f);
+            continue;
+        }
+        float noteAmp = avgAmp;
+        if (!b.envPeaks.empty()) {
+            float s = 0.0f; for (float pk : b.envPeaks) s += pk;
+            noteAmp = std::max(0.05f, s / static_cast<float>(b.envPeaks.size()));
+        }
+        const float diffDb = 20.0f * std::log10(avgAmp / noteAmp);
+        const float amt = diffDb > 0.0f ? qAmt : lAmt;
+        b.gainDb = std::clamp(diffDb * amt, -14.0f, 12.0f);
+    }
+    syncNotesToAudio();
+    repaint();
+}
+
+void ToneBlobAudioProcessorEditor::paintLevelMacroPanel(juce::Graphics& g, int selectedCount) const {
+    const auto p = getLevelPanelBounds();
+    g.setColour(juce::Colour(0x78000000));
+    g.fillRoundedRectangle(p.translated(0.0f, 6.0f), 8.0f);
+    g.setColour(juce::Colour(0xff1c1f26));
+    g.fillRoundedRectangle(p, 7.0f);
+    g.setColour(juce::Colour(0xff353944));
+    g.drawRoundedRectangle(p, 7.0f, 1.0f);
+
+    g.setColour(juce::Colours::white);
+    g.setFont(juce::Font(12.5f, juce::Font::bold));
+    g.drawText(juce::String::fromUTF8("Leveling Macro (C\u00e2n \u0111\u1ec1u \u00e2m l\u01b0\u1ee3ng)"),
+               static_cast<int>(p.getX() + 16.0f), static_cast<int>(p.getY() + 12.0f), 232, 22, juce::Justification::centredLeft);
+    g.setColour(juce::Colour(0xff9aa0ad));
+    g.setFont(juce::Font(11.5f, juce::Font::plain));
+    g.drawText(juce::String(std::max(1, selectedCount)) + juce::String::fromUTF8(" n\u1ed1t"),
+               static_cast<int>(p.getRight() - 62.0f), static_cast<int>(p.getY() + 12.0f), 46, 22, juce::Justification::centredRight);
+
+    auto drawSlider = [&](int idx, const char* labelUtf8, const juce::String& valStr, juce::Colour valCol, float normVal) {
+        const auto srRect = getLevelSliderRect(idx);
+        g.setFont(juce::Font(11.5f, juce::Font::plain));
+        g.setColour(juce::Colour(0xffb8becb));
+        g.drawText(juce::String::fromUTF8(labelUtf8),
+                   static_cast<int>(srRect.getX()), static_cast<int>(srRect.getY() - 21.0f), 210, 18, juce::Justification::centredLeft);
+        g.setColour(valCol);
+        g.setFont(juce::Font(11.5f, juce::Font::bold));
+        g.drawText(valStr,
+                   static_cast<int>(srRect.getRight() - 64.0f), static_cast<int>(srRect.getY() - 21.0f), 64, 18, juce::Justification::centredRight);
+        const float cy = srRect.getCentreY();
+        const float tx1 = srRect.getX() + 5.0f;
+        const float tx2 = srRect.getRight() - 5.0f;
+        g.setColour(juce::Colour(0xff3c414d));
+        g.fillRoundedRectangle(tx1, cy - 2.0f, tx2 - tx1, 4.0f, 2.0f);
+        const float thumbX = tx1 + std::clamp(normVal, 0.0f, 1.0f) * (tx2 - tx1);
+        g.setColour(activeLevelSlider == idx ? juce::Colour(0xffff9a47) : juce::Colour(0xffe67e32));
+        g.fillEllipse(thumbX - 6.0f, cy - 6.0f, 12.0f, 12.0f);
+        g.setColour(juce::Colour(0xff1c1f26));
+        g.drawEllipse(thumbX - 6.0f, cy - 6.0f, 12.0f, 12.0f, 1.0f);
+    };
+
+    drawSlider(0, "N\u00e2ng n\u1ed1t nh\u1ecf l\u1edbn l\u00ean",
+               juce::String(static_cast<int>(std::round(lvlSoftBoostPct))) + "%",
+               juce::Colour(0xff4ade80), lvlSoftBoostPct / 100.0f);
+    drawSlider(1, "H\u1ea1 n\u1ed1t l\u1edbn nh\u1ecf l\u1ea1i",
+               juce::String(static_cast<int>(std::round(lvlLoudCutPct))) + "%",
+               juce::Colour(0xfffb923c), lvlLoudCutPct / 100.0f);
+
+    // Subtle divider above Sibilant slider (matches screenshot)
+    g.setColour(juce::Colour(0xff2e323d));
+    g.drawHorizontalLine(static_cast<int>(p.getY() + 150.0f), p.getX() + 16.0f, p.getRight() - 16.0f);
+
+    const int sibInt = static_cast<int>(std::round(lvlSibilantDb));
+    drawSlider(2, "\u00c2m gi\u00f3 (Sibilant)",
+               (sibInt > 0 ? "+" : "") + juce::String(sibInt) + " dB",
+               juce::Colours::white, (lvlSibilantDb + 18.0f) / 30.0f);
+
+    const auto bClose = getLevelFooterBtnRect(0);
+    if (hoveredLevelBtn == 0) {
+        g.setColour(juce::Colour(0xff2c303a));
+        g.fillRoundedRectangle(bClose, 4.0f);
+    }
+    g.setColour(juce::Colour(0xffb8becb));
+    g.setFont(juce::Font(12.0f, juce::Font::plain));
+    g.drawText(juce::String::fromUTF8("\u0110\u00f3ng"), bClose.toNearestInt(), juce::Justification::centred);
+
+    const auto bApply = getLevelFooterBtnRect(1);
+    g.setColour(hoveredLevelBtn == 1 ? juce::Colour(0xfff28c3f) : juce::Colour(0xffe67e32));
+    g.fillRoundedRectangle(bApply, 4.0f);
+    g.setColour(juce::Colour(0xff14161c));
+    g.setFont(juce::Font(12.0f, juce::Font::bold));
+    g.drawText(juce::String::fromUTF8("\u00c1p d\u1ee5ng"), bApply.toNearestInt(), juce::Justification::centred);
+}
+
 void ToneBlobAudioProcessorEditor::openLevelMacroPopup() {
-    juce::PopupMenu m;
-    m.addSectionHeader("Leveling Macro (Melodyne 5)");
-    m.addItem(1, "Quiet +35% / Loud -35% (Balanced)");
-    m.addItem(2, "Quiet +60% / Loud -50% (Tight Pop)");
-    m.addItem(3, "Boost Quiet +80% Only");
-    m.addItem(4, "Tame Loud -60% Only");
-    m.addItem(5, "Sibilants -4 dB");
-    m.addSeparator();
-    m.addItem(6, "Reset All Gains (0 dB)");
-    const auto r = getMacroBtnRect(2).toNearestInt();
-    m.showMenuAsync(juce::PopupMenu::Options().withTargetScreenArea(localAreaToGlobal(r)), [this](int res) {
-        auto* src = getPrimaryARASource();
-        if (!src || res == 0 || src->detectedNotes.empty()) return;
-        pushUndo();
-        if (res == 6) {
-            for (auto& b : src->detectedNotes) b.gainDb = 0.0f;
-            syncNotesToAudio(); repaint(); return;
-        }
-        if (res == 5) {
-            for (auto& b : src->detectedNotes) if (b.isSibilant) b.gainDb = std::clamp(b.gainDb - 4.0f, -18.0f, 12.0f);
-            syncNotesToAudio(); repaint(); return;
-        }
-        float qPct = 35.0f, lPct = 35.0f;
-        if (res == 2) { qPct = 60.0f; lPct = 50.0f; }
-        else if (res == 3) { qPct = 80.0f; lPct = 0.0f; }
-        else if (res == 4) { qPct = 0.0f; lPct = 60.0f; }
-        float avgAmp = 0.0f;
-        int cnt = 0;
-        for (const auto& b : src->detectedNotes) {
-            if (!b.envPeaks.empty()) {
-                float s = 0.0f; for (float p : b.envPeaks) s += p;
-                avgAmp += s / static_cast<float>(b.envPeaks.size()); cnt++;
-            }
-        }
-        avgAmp = cnt > 0 ? std::max(0.05f, avgAmp / static_cast<float>(cnt)) : 0.5f;
-        for (size_t i = 0; i < src->detectedNotes.size(); ++i) {
-            if (!selectedNoteIndices.empty() && selectedNoteIndices.count(static_cast<int>(i)) == 0) continue;
-            auto& b = src->detectedNotes[i];
-            if (b.isSibilant) continue;
-            float noteAmp = avgAmp;
-            if (!b.envPeaks.empty()) {
-                float s = 0.0f; for (float p : b.envPeaks) s += p;
-                noteAmp = std::max(0.05f, s / static_cast<float>(b.envPeaks.size()));
-            }
-            const float diffDb = 20.0f * std::log10(avgAmp / noteAmp);
-            const float amt = diffDb > 0.0f ? (qPct / 100.0f) : (lPct / 100.0f);
-            b.gainDb = std::clamp(diffDb * amt, -14.0f, 12.0f);
-        }
-        syncNotesToAudio();
-        repaint();
-    });
+    const bool wasOpen = levelPanelOpen;
+    closeAllFloatingPanels();
+    levelPanelOpen = !wasOpen;
+    repaint();
+}
+
+juce::Rectangle<float> ToneBlobAudioProcessorEditor::getShortcutsPanelBounds() const noexcept {
+    constexpr float kW = 424.0f;
+    constexpr float kH = 344.0f;
+    const float px = std::clamp((static_cast<float>(getWidth()) - kW) * 0.5f, 8.0f, std::max(8.0f, static_cast<float>(getWidth()) - kW - 8.0f));
+    const float py = std::clamp(kMenuBarH + kToolbarH + 10.0f, 8.0f, std::max(8.0f, static_cast<float>(getHeight()) - kH - 8.0f));
+    return { px, py, kW, kH };
+}
+
+juce::Rectangle<float> ToneBlobAudioProcessorEditor::getShortcutRowRect(int index) const noexcept {
+    const auto p = getShortcutsPanelBounds();
+    const int col = index / 7;
+    const int row = index % 7;
+    const float colW = (p.getWidth() - 40.0f) * 0.5f;
+    const float rx = p.getX() + 14.0f + static_cast<float>(col) * (colW + 12.0f);
+    const float ry = p.getY() + 62.0f + static_cast<float>(row) * 31.0f;
+    return { rx, ry, colW, 27.0f };
+}
+
+juce::Rectangle<float> ToneBlobAudioProcessorEditor::getShortcutFooterBtnRect(int index) const noexcept {
+    const auto p = getShortcutsPanelBounds();
+    const float by = p.getBottom() - 42.0f;
+    if (index == 0) return { p.getX() + 14.0f, by, 86.0f, 28.0f }; // Mặc định
+    return { p.getRight() - 80.0f, by, 66.0f, 28.0f }; // Đóng
+}
+
+void ToneBlobAudioProcessorEditor::paintShortcutsPanel(juce::Graphics& g) const {
+    const auto p = getShortcutsPanelBounds();
+    g.setColour(juce::Colour(0x88000000));
+    g.fillRoundedRectangle(p.translated(0.0f, 6.0f), 8.0f);
+    g.setColour(juce::Colour(0xff1c1f26));
+    g.fillRoundedRectangle(p, 7.0f);
+    g.setColour(juce::Colour(0xff353944));
+    g.drawRoundedRectangle(p, 7.0f, 1.0f);
+
+    g.setColour(juce::Colours::white);
+    g.setFont(juce::Font(13.0f, juce::Font::bold));
+    g.drawText(juce::String::fromUTF8("C\u00e0i \u0111\u1eb7t ph\u00edm t\u1eaft c\u00f4ng c\u1ee5"),
+               static_cast<int>(p.getX() + 14.0f), static_cast<int>(p.getY() + 12.0f), 260, 20, juce::Justification::centredLeft);
+    g.setColour(juce::Colour(0xff9aa0ad));
+    g.setFont(juce::Font(10.5f, juce::Font::plain));
+    g.drawText(juce::String::fromUTF8("Nh\u1ea5n v\u00e0o \u00f4 ph\u00edm r\u1ed3i b\u1ea5m ph\u00edm m\u1edbi (A-Z, 0-9). ESC \u0111\u1ec3 h\u1ee7y."),
+               static_cast<int>(p.getX() + 14.0f), static_cast<int>(p.getY() + 33.0f), static_cast<int>(p.getWidth() - 28.0f), 16, juce::Justification::centredLeft);
+
+    const char* names[14] = {
+        "Main Tool", "Pitch Tool", "Formant", "Amplitude", "Time Tool", "Note Split", "Scroll / Hand",
+        "Modulation", "Brush Draw", "Fade Tool", "Attack Speed", "Zoom Tool", "Pitch Drift", "Sibilant"
+    };
+
+    for (int i = 0; i < 14; ++i) {
+        const auto rr = getShortcutRowRect(i);
+        const bool isCap = (capturingToolIdx == i);
+        const bool isHov = (hoveredShortcutIdx == i);
+        g.setColour(isCap ? juce::Colour(0xff302820) : (isHov ? juce::Colour(0xff282c36) : juce::Colour(0xff22252d)));
+        g.fillRoundedRectangle(rr, 4.0f);
+        g.setColour(isCap ? juce::Colour(0xffe67e32) : (isHov ? juce::Colour(0xff4c5364) : juce::Colour(0xff2f3440)));
+        g.drawRoundedRectangle(rr, 4.0f, 1.0f);
+
+        drawToolIcon(g, kAllTools[i], { rr.getX() + 6.0f, rr.getY() + 5.0f, 17.0f, 17.0f },
+                     isCap ? juce::Colour(0xffe67e32) : juce::Colour(0xffcfd4de), 0.0f);
+        g.setColour(juce::Colour(0xffdfe3ec));
+        g.setFont(juce::Font(11.0f, juce::Font::plain));
+        g.drawText(names[i], static_cast<int>(rr.getX() + 28.0f), static_cast<int>(rr.getY()),
+                   static_cast<int>(rr.getWidth() - 78.0f), static_cast<int>(rr.getHeight()), juce::Justification::centredLeft);
+
+        const juce::Rectangle<float> cap(rr.getRight() - 46.0f, rr.getY() + 4.0f, 40.0f, 19.0f);
+        g.setColour(isCap ? juce::Colour(0xffe67e32) : juce::Colour(0xff15171d));
+        g.fillRoundedRectangle(cap, 3.0f);
+        g.setColour(isCap ? juce::Colour(0xffffb37a) : juce::Colour(0xff404655));
+        g.drawRoundedRectangle(cap, 3.0f, 1.0f);
+        g.setColour(isCap ? juce::Colour(0xff14161c) : juce::Colours::white);
+        g.setFont(juce::Font(10.5f, juce::Font::bold));
+        const juce::String kTxt = isCap ? "..." : juce::String::charToString(static_cast<juce::juce_wchar>(juce::CharacterFunctions::toUpperCase(toolKeys[i])));
+        g.drawText(kTxt, cap.toNearestInt(), juce::Justification::centred);
+    }
+
+    g.setColour(juce::Colour(0xff2e323d));
+    g.drawHorizontalLine(static_cast<int>(p.getBottom() - 52.0f), p.getX() + 14.0f, p.getRight() - 14.0f);
+
+    const auto bReset = getShortcutFooterBtnRect(0);
+    g.setColour(hoveredShortcutBtn == 0 ? juce::Colour(0xff383d4a) : juce::Colour(0xff282c36));
+    g.fillRoundedRectangle(bReset, 4.0f);
+    g.setColour(hoveredShortcutBtn == 0 ? juce::Colour(0xffe67e32) : juce::Colour(0xff4a5060));
+    g.drawRoundedRectangle(bReset, 4.0f, 1.0f);
+    g.setColour(juce::Colours::white);
+    g.setFont(juce::Font(11.0f, juce::Font::plain));
+    g.drawText(juce::String::fromUTF8("M\u1eb7c \u0111\u1ecbnh"), bReset.toNearestInt(), juce::Justification::centred);
+
+    const auto bClose = getShortcutFooterBtnRect(1);
+    g.setColour(hoveredShortcutBtn == 1 ? juce::Colour(0xfff28c3f) : juce::Colour(0xffe67e32));
+    g.fillRoundedRectangle(bClose, 4.0f);
+    g.setColour(juce::Colour(0xff14161c));
+    g.setFont(juce::Font(11.5f, juce::Font::bold));
+    g.drawText(juce::String::fromUTF8("\u0110\u00f3ng"), bClose.toNearestInt(), juce::Justification::centred);
 }
 
 void ToneBlobAudioProcessorEditor::openVibratoPopup() {
     if (vibPanelOpen) {
-        vibPanelOpen = false;
-        activeVibSlider = -1;
-        hoveredVibBtn = -1;
+        closeAllFloatingPanels();
         repaint();
         return;
     }
+    closeAllFloatingPanels();
     if (auto* src = getPrimaryARASource()) {
         int refIdx = -1;
         if (primarySelectedIndex >= 0 && static_cast<size_t>(primarySelectedIndex) < src->detectedNotes.size())
@@ -2116,6 +2478,27 @@ void ToneBlobAudioProcessorEditor::paint(juce::Graphics& g) {
     g.setColour(isClassic ? juce::Colour(0xffb4b7be) : juce::Colour(0xff2a2e37));
     g.drawHorizontalLine(static_cast<int>(kMenuBarH) - 1, 0.0f, W);
 
+    // Subtle keyboard shortcuts icon button beside brand wordmark
+    {
+        const auto kr = getShortcutsToggleRect();
+        g.setColour(shortcutsPanelOpen
+            ? juce::Colour(0xffe67e32)
+            : (isClassic ? juce::Colour(0xffdcdee2) : juce::Colour(0xff23262e)));
+        g.fillRoundedRectangle(kr, 3.0f);
+        g.setColour(shortcutsPanelOpen
+            ? juce::Colour(0xffb85c1b)
+            : (isClassic ? juce::Colour(0xffa5a8b0) : juce::Colour(0xff383c47)));
+        g.drawRoundedRectangle(kr, 3.0f, 1.0f);
+        const juce::Colour kc = shortcutsPanelOpen
+            ? juce::Colour(0xff14161c)
+            : (isClassic ? juce::Colour(0xff373c46) : juce::Colour(0xffcfd4de));
+        g.setColour(kc);
+        g.drawRoundedRectangle(kr.reduced(4.0f, 4.0f), 1.5f, 1.1f);
+        for (int i = 0; i < 3; ++i)
+            g.fillRect(kr.getX() + 6.5f + static_cast<float>(i) * 4.0f, kr.getY() + 6.5f, 2.2f, 2.0f);
+        g.fillRect(kr.getX() + 7.5f, kr.getY() + 10.0f, 9.0f, 1.8f);
+    }
+
     // Subtle right-side wordmark matching MelodyneMenuBar.tsx
     const juce::String brand = juce::String::fromUTF8("MeL\xe1\xbb\xad" "a-dyne");
     g.setColour(isClassic ? juce::Colour(0xff1c1f24) : juce::Colour(0xfff2f4f7));
@@ -2126,7 +2509,7 @@ void ToneBlobAudioProcessorEditor::paint(juce::Graphics& g) {
     g.drawText("studio", getWidth() - 90, 0, 42, static_cast<int>(kMenuBarH), juce::Justification::centredLeft);
     g.setColour(isClassic ? juce::Colour(0xff727885) : juce::Colour(0xff6b7280));
     g.setFont(juce::Font(9.5f, juce::Font::plain));
-    g.drawText("v1.2.3", getWidth() - 48, 0, 40, static_cast<int>(kMenuBarH), juce::Justification::centredRight);
+    g.drawText("v1.2.4", getWidth() - 48, 0, 40, static_cast<int>(kMenuBarH), juce::Justification::centredRight);
 
     // 2. Main Toolbar (42px)
     g.setColour(isClassic ? juce::Colour(0xffd0d2d7) : juce::Colour(0xff1a1c21));
@@ -3057,7 +3440,8 @@ void ToneBlobAudioProcessorEditor::paint(juce::Graphics& g) {
         // Vovious-style On-Note Hover Tool Overlay (ONLY when activeTool == ToolMode::Main)
         const int vovIdx = (activeVoviousHandle != VoviousHandle::None && dragNoteIndex >= 0)
             ? dragNoteIndex : voviousNoteIndex;
-        if (!paletteOpen && !vibPanelOpen && activeTool == ToolMode::Main
+        if (!paletteOpen && !vibPanelOpen && !pitchPanelOpen && !levelPanelOpen && !shortcutsPanelOpen
+            && activeTool == ToolMode::Main
             && dragKind != DragKind::Marquee && dragKind != DragKind::DrawCurve && dragKind != DragKind::Pan
             && vovIdx >= 0 && static_cast<size_t>(vovIdx) < notes.size()) {
             paintVoviousOverlay(g, notes[static_cast<size_t>(vovIdx)], sr, plot);
@@ -3214,14 +3598,17 @@ void ToneBlobAudioProcessorEditor::paint(juce::Graphics& g) {
         g.drawText(dragTooltipText, tr.toNearestInt(), juce::Justification::centred);
     }
 
-    // 6.5. Interactive Vibrato Editor Panel (matching web UI)
-    if (vibPanelOpen) {
+    // 6.5. Interactive Macro & Shortcut Panels (matching web UI)
+    if (pitchPanelOpen || levelPanelOpen || vibPanelOpen) {
         int selCnt = static_cast<int>(selectedNoteIndices.size());
         if (selCnt == 0) {
             if (auto* vsrc = getPrimaryARASource()) selCnt = static_cast<int>(vsrc->detectedNotes.size());
         }
-        paintVibratoPanel(g, selCnt);
+        if (pitchPanelOpen) paintPitchMacroPanel(g, selCnt);
+        if (levelPanelOpen) paintLevelMacroPanel(g, selCnt);
+        if (vibPanelOpen) paintVibratoPanel(g, selCnt);
     }
+    if (shortcutsPanelOpen) paintShortcutsPanel(g);
 
     // 7. Right-click hold-drag-release Floating Tool Palette
     if (paletteOpen) paintFloatingPalette(g);
@@ -3303,6 +3690,52 @@ void ToneBlobAudioProcessorEditor::resized() {
 // ============================================================================
 void ToneBlobAudioProcessorEditor::mouseMove(const juce::MouseEvent& e) {
     if (paletteOpen) return;
+    if (pitchPanelOpen) {
+        const auto pp = getPitchPanelBounds();
+        if (pp.contains(e.position)) {
+            int nextBtn = -1;
+            for (int i = 0; i < 2; ++i) if (getPitchFooterBtnRect(i).contains(e.position)) nextBtn = i;
+            bool onSlider = false;
+            for (int i = 0; i < 2; ++i) if (getPitchSliderRect(i).expanded(4.0f, 7.0f).contains(e.position)) onSlider = true;
+            setMouseCursor(onSlider ? juce::MouseCursor::LeftRightResizeCursor
+                                    : (nextBtn >= 0 ? juce::MouseCursor::PointingHandCursor : juce::MouseCursor::NormalCursor));
+            if (nextBtn != hoveredPitchBtn) { hoveredPitchBtn = nextBtn; repaint(); }
+            return;
+        } else if (hoveredPitchBtn != -1) {
+            hoveredPitchBtn = -1; repaint();
+        }
+    }
+    if (levelPanelOpen) {
+        const auto lp = getLevelPanelBounds();
+        if (lp.contains(e.position)) {
+            int nextBtn = -1;
+            for (int i = 0; i < 2; ++i) if (getLevelFooterBtnRect(i).contains(e.position)) nextBtn = i;
+            bool onSlider = false;
+            for (int i = 0; i < 3; ++i) if (getLevelSliderRect(i).expanded(4.0f, 7.0f).contains(e.position)) onSlider = true;
+            setMouseCursor(onSlider ? juce::MouseCursor::LeftRightResizeCursor
+                                    : (nextBtn >= 0 ? juce::MouseCursor::PointingHandCursor : juce::MouseCursor::NormalCursor));
+            if (nextBtn != hoveredLevelBtn) { hoveredLevelBtn = nextBtn; repaint(); }
+            return;
+        } else if (hoveredLevelBtn != -1) {
+            hoveredLevelBtn = -1; repaint();
+        }
+    }
+    if (shortcutsPanelOpen) {
+        const auto sp = getShortcutsPanelBounds();
+        if (sp.contains(e.position)) {
+            int nextIdx = -1;
+            for (int i = 0; i < 14; ++i) if (getShortcutRowRect(i).contains(e.position)) nextIdx = i;
+            int nextBtn = -1;
+            for (int i = 0; i < 2; ++i) if (getShortcutFooterBtnRect(i).contains(e.position)) nextBtn = i;
+            setMouseCursor((nextIdx >= 0 || nextBtn >= 0) ? juce::MouseCursor::PointingHandCursor : juce::MouseCursor::NormalCursor);
+            if (nextIdx != hoveredShortcutIdx || nextBtn != hoveredShortcutBtn) {
+                hoveredShortcutIdx = nextIdx; hoveredShortcutBtn = nextBtn; repaint();
+            }
+            return;
+        } else if (hoveredShortcutIdx != -1 || hoveredShortcutBtn != -1) {
+            hoveredShortcutIdx = -1; hoveredShortcutBtn = -1; repaint();
+        }
+    }
     if (vibPanelOpen) {
         const auto vp = getVibPanelBounds();
         if (vp.contains(e.position)) {
@@ -3319,6 +3752,10 @@ void ToneBlobAudioProcessorEditor::mouseMove(const juce::MouseEvent& e) {
             hoveredVibBtn = -1;
             repaint();
         }
+    }
+    if (getShortcutsToggleRect().contains(e.position)) {
+        setMouseCursor(juce::MouseCursor::PointingHandCursor);
+        return;
     }
 
     auto* src = getPrimaryARASource();
@@ -3467,6 +3904,86 @@ void ToneBlobAudioProcessorEditor::mouseDown(const juce::MouseEvent& e) {
         hoveredPaletteIndex = hitTestPaletteIndex(e.position);
         repaint();
         return;
+    }
+
+    // Handle Keyboard Shortcuts toggle icon in menu bar
+    if (getShortcutsToggleRect().contains(e.position)) {
+        openShortcutsPanel();
+        return;
+    }
+
+    // Handle interactive Shortcuts Settings panel
+    if (shortcutsPanelOpen) {
+        const auto sp = getShortcutsPanelBounds();
+        if (sp.contains(e.position)) {
+            for (int i = 0; i < 14; ++i) {
+                if (getShortcutRowRect(i).contains(e.position)) {
+                    capturingToolIdx = (capturingToolIdx == i) ? -1 : i;
+                    repaint();
+                    return;
+                }
+            }
+            if (getShortcutFooterBtnRect(0).contains(e.position)) { resetShortcuts(); return; }
+            if (getShortcutFooterBtnRect(1).contains(e.position)) { closeAllFloatingPanels(); repaint(); return; }
+            return;
+        }
+        closeAllFloatingPanels();
+        repaint();
+    }
+
+    // Handle interactive Correct Pitch Macro panel
+    if (pitchPanelOpen) {
+        const auto pp = getPitchPanelBounds();
+        if (pp.contains(e.position)) {
+            for (int i = 0; i < 2; ++i) {
+                const auto srRect = getPitchSliderRect(i);
+                if (srRect.expanded(4.0f, 7.0f).contains(e.position)) {
+                    const float frac = std::clamp((e.position.x - (srRect.getX() + 5.0f)) / std::max(1.0f, srRect.getWidth() - 10.0f), 0.0f, 1.0f);
+                    if (i == 0) pitchMacroCenter = frac * 100.0f;
+                    else pitchMacroDrift = frac * 100.0f;
+                    activePitchSlider = i;
+                    dragKind = DragKind::PitchSlider;
+                    repaint();
+                    return;
+                }
+            }
+            if (getPitchFooterBtnRect(0).contains(e.position)) { pitchPanelOpen = false; activePitchSlider = -1; repaint(); return; }
+            if (getPitchFooterBtnRect(1).contains(e.position)) { applyPitchMacro(); pitchPanelOpen = false; activePitchSlider = -1; repaint(); return; }
+            return;
+        }
+        if (!getMacroBtnRect(0).contains(e.position)) {
+            pitchPanelOpen = false;
+            activePitchSlider = -1;
+            repaint();
+        }
+    }
+
+    // Handle interactive Leveling Macro panel
+    if (levelPanelOpen) {
+        const auto lp = getLevelPanelBounds();
+        if (lp.contains(e.position)) {
+            for (int i = 0; i < 3; ++i) {
+                const auto srRect = getLevelSliderRect(i);
+                if (srRect.expanded(4.0f, 7.0f).contains(e.position)) {
+                    const float frac = std::clamp((e.position.x - (srRect.getX() + 5.0f)) / std::max(1.0f, srRect.getWidth() - 10.0f), 0.0f, 1.0f);
+                    if (i == 0) lvlSoftBoostPct = frac * 100.0f;
+                    else if (i == 1) lvlLoudCutPct = frac * 100.0f;
+                    else lvlSibilantDb = -18.0f + frac * 30.0f;
+                    activeLevelSlider = i;
+                    dragKind = DragKind::LevelSlider;
+                    repaint();
+                    return;
+                }
+            }
+            if (getLevelFooterBtnRect(0).contains(e.position)) { levelPanelOpen = false; activeLevelSlider = -1; repaint(); return; }
+            if (getLevelFooterBtnRect(1).contains(e.position)) { applyLevelMacro(); levelPanelOpen = false; activeLevelSlider = -1; repaint(); return; }
+            return;
+        }
+        if (!getMacroBtnRect(2).contains(e.position)) {
+            levelPanelOpen = false;
+            activeLevelSlider = -1;
+            repaint();
+        }
     }
 
     // Handle interactive Vibrato Editor Panel clicks/drags
@@ -3652,6 +4169,15 @@ void ToneBlobAudioProcessorEditor::mouseDown(const juce::MouseEvent& e) {
     dragCurrY = e.position.y;
     showDragTooltip = false;
 
+    // Cubase-style middle-mouse drag panning from ANY active tool (shows closed grabbing-hand fist cursor)
+    if (e.mods.isMiddleButtonDown() || activeTool == ToolMode::Pan) {
+        dragKind = DragKind::Pan;
+        dragInitViewStart = viewStartSec;
+        dragInitViewMinMidi = viewMinMidi;
+        setMouseCursor(grabbingHandCursor);
+        return;
+    }
+
     if (activeTool == ToolMode::Zoom) {
         dragKind = DragKind::ZoomDrag;
         dragInitViewSpan = viewSpanSec;
@@ -3662,12 +4188,6 @@ void ToneBlobAudioProcessorEditor::mouseDown(const juce::MouseEvent& e) {
         zoomDidDrag = false;
         zoomAltDown = e.mods.isAltDown();
         repaint();
-        return;
-    }
-    if (activeTool == ToolMode::Pan || e.mods.isMiddleButtonDown()) {
-        dragKind = DragKind::Pan;
-        dragInitViewStart = viewStartSec;
-        dragInitViewMinMidi = viewMinMidi;
         return;
     }
 
@@ -4015,6 +4535,25 @@ void ToneBlobAudioProcessorEditor::mouseDrag(const juce::MouseEvent& e) {
         return;
     }
 
+    if (dragKind == DragKind::PitchSlider && activePitchSlider >= 0) {
+        const auto srRect = getPitchSliderRect(activePitchSlider);
+        const float frac = std::clamp((e.position.x - (srRect.getX() + 5.0f)) / std::max(1.0f, srRect.getWidth() - 10.0f), 0.0f, 1.0f);
+        if (activePitchSlider == 0) pitchMacroCenter = frac * 100.0f;
+        else pitchMacroDrift = frac * 100.0f;
+        repaint();
+        return;
+    }
+
+    if (dragKind == DragKind::LevelSlider && activeLevelSlider >= 0) {
+        const auto srRect = getLevelSliderRect(activeLevelSlider);
+        const float frac = std::clamp((e.position.x - (srRect.getX() + 5.0f)) / std::max(1.0f, srRect.getWidth() - 10.0f), 0.0f, 1.0f);
+        if (activeLevelSlider == 0) lvlSoftBoostPct = frac * 100.0f;
+        else if (activeLevelSlider == 1) lvlLoudCutPct = frac * 100.0f;
+        else lvlSibilantDb = -18.0f + frac * 30.0f;
+        repaint();
+        return;
+    }
+
     if (dragKind == DragKind::VibSlider && activeVibSlider >= 0) {
         const auto srRect = getVibSliderRect(activeVibSlider);
         const float frac = std::clamp((e.position.x - (srRect.getX() + 5.0f)) / std::max(1.0f, srRect.getWidth() - 10.0f), 0.0f, 1.0f);
@@ -4069,9 +4608,14 @@ void ToneBlobAudioProcessorEditor::mouseDrag(const juce::MouseEvent& e) {
         const float fine = e.mods.isAltDown() ? 0.25f : 1.0f;
         const float rawDelta = (dy / std::max(4.0f, pxPerSemi)) * fine;
         float nextMidi = std::clamp(dragInitVal + rawDelta, 32.0f, 92.0f);
-        if (snapToScale && !e.mods.isAltDown()) {
-            const auto params = audioProcessor.readPitchParams();
-            nextMidi = toneblob::OfflinePitchEngine::snapToScale(nextMidi, params.keyRoot, params.scale);
+        if (!e.mods.isAltDown()) {
+            if (snapToScale) {
+                const auto params = audioProcessor.readPitchParams();
+                nextMidi = toneblob::OfflinePitchEngine::snapToScale(nextMidi, params.keyRoot, params.scale);
+            } else {
+                // Scale Lock OFF: snap cleanly to chromatic semitones (hold Alt for free micro-pitch)
+                nextMidi = std::round(nextMidi);
+            }
         }
         const float shift = nextMidi - dragInitVal;
         for (int idx : selectedNoteIndices) {
@@ -4176,6 +4720,20 @@ void ToneBlobAudioProcessorEditor::mouseUp(const juce::MouseEvent& e) {
         }
         if (activeTool != ToolMode::Draw && draftCurveNoteIndex >= 0) commitDraftCurve();
         setMouseCursor(getActiveToolCursor());
+        repaint();
+        return;
+    }
+
+    if (dragKind == DragKind::PitchSlider) {
+        activePitchSlider = -1;
+        dragKind = DragKind::None;
+        repaint();
+        return;
+    }
+
+    if (dragKind == DragKind::LevelSlider) {
+        activeLevelSlider = -1;
+        dragKind = DragKind::None;
         repaint();
         return;
     }
@@ -4302,6 +4860,9 @@ void ToneBlobAudioProcessorEditor::mouseUp(const juce::MouseEvent& e) {
 void ToneBlobAudioProcessorEditor::mouseDoubleClick(const juce::MouseEvent& e) {
     grabKeyboardFocus();
     if (vibPanelOpen && getVibPanelBounds().contains(e.position)) return;
+    if (pitchPanelOpen && getPitchPanelBounds().contains(e.position)) return;
+    if (levelPanelOpen && getLevelPanelBounds().contains(e.position)) return;
+    if (shortcutsPanelOpen && getShortcutsPanelBounds().contains(e.position)) return;
     if (getBlobSliderRect().contains(e.position)) {
         blobScale = 1.0f;
         repaint();
@@ -4397,7 +4958,9 @@ void ToneBlobAudioProcessorEditor::mouseDoubleClick(const juce::MouseEvent& e) {
     if (hitIdx >= 0) {
         pushUndo();
         auto& b = src->detectedNotes[static_cast<size_t>(hitIdx)];
-        b.targetMidi = toneblob::OfflinePitchEngine::snapToScale(b.origMidi, params.keyRoot, params.scale);
+        b.targetMidi = snapToScale
+            ? toneblob::OfflinePitchEngine::snapToScale(b.origMidi, params.keyRoot, params.scale)
+            : std::round(b.origMidi);
         selectedNoteIndices.clear();
         selectedNoteIndices.insert(hitIdx);
         primarySelectedIndex = hitIdx;
@@ -4459,9 +5022,30 @@ bool ToneBlobAudioProcessorEditor::keyPressed(const juce::KeyPress& key) {
         if (key == juce::KeyPress::returnKey) { commitDraftCurve(); return true; }
         if (key == juce::KeyPress::escapeKey) { cancelDraftCurve(); return true; }
     }
-    if (vibPanelOpen && key == juce::KeyPress::escapeKey) {
-        vibPanelOpen = false;
-        activeVibSlider = -1;
+    if (shortcutsPanelOpen && capturingToolIdx >= 0) {
+        if (key == juce::KeyPress::escapeKey) {
+            capturingToolIdx = -1;
+            repaint();
+            return true;
+        }
+        const char ch = static_cast<char>(juce::CharacterFunctions::toLowerCase(key.getTextCharacter()));
+        if ((ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9')) {
+            const char oldKey = toolKeys[capturingToolIdx];
+            for (int i = 0; i < 14; ++i) {
+                if (i != capturingToolIdx && toolKeys[i] == ch) {
+                    toolKeys[i] = oldKey; // Auto-swap duplicate shortcut!
+                }
+            }
+            toolKeys[capturingToolIdx] = ch;
+            capturingToolIdx = -1;
+            saveShortcuts();
+            repaint();
+            return true;
+        }
+        return true;
+    }
+    if ((vibPanelOpen || pitchPanelOpen || levelPanelOpen || shortcutsPanelOpen) && key == juce::KeyPress::escapeKey) {
+        closeAllFloatingPanels();
         repaint();
         return true;
     }
@@ -4501,22 +5085,13 @@ bool ToneBlobAudioProcessorEditor::keyPressed(const juce::KeyPress& key) {
             }
         }
     }
-    const char c = static_cast<char>(key.getTextCharacter());
-    if (c == '1') activeTool = ToolMode::Main;
-    else if (c == '2') activeTool = ToolMode::Pitch;
-    else if (c == '3') activeTool = ToolMode::Formant;
-    else if (c == '4') activeTool = ToolMode::Amplitude;
-    else if (c == '5') activeTool = ToolMode::Timing;
-    else if (c == '6') activeTool = ToolMode::Split;
-    else if (c == '7' || c == 'l' || c == 'L') activeTool = ToolMode::Draw;
-    else if (c == 'm' || c == 'M') activeTool = ToolMode::Modulation;
-    else if (c == 'd' || c == 'D') activeTool = ToolMode::Drift;
-    else if (c == 's' || c == 'S') activeTool = ToolMode::Sibilant;
-    else if (c == 'a' || c == 'A') activeTool = ToolMode::Attack;
-    else if (c == 'f' || c == 'F') activeTool = ToolMode::Fade;
-    else if (c == 'h' || c == 'H') activeTool = ToolMode::Pan;
-    else if (c == 'z' || c == 'Z') activeTool = ToolMode::Zoom;
-    else return false;
+    const char c = static_cast<char>(juce::CharacterFunctions::toLowerCase(key.getTextCharacter()));
+    int matchedIdx = -1;
+    for (int i = 0; i < 14; ++i) {
+        if (toolKeys[i] == c) { matchedIdx = i; break; }
+    }
+    if (matchedIdx < 0) return false;
+    activeTool = kAllTools[matchedIdx];
     if (activeTool != ToolMode::Main) {
         voviousNoteIndex = -1;
         hoveredVoviousHandle = VoviousHandle::None;

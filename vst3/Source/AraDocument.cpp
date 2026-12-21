@@ -343,9 +343,8 @@ bool ToneBlobARAPlaybackRenderer::processBlock(juce::AudioBuffer<float>& buffer,
 
             if (!gotAudio) continue;
 
-            // Process in smooth 128-sample (~2.6ms) sub-blocks with seamless cross-gap interpolation
-            // so pitch/formant/gain glide smoothly across every note seam instead of jumping or dropping to 0!
-            constexpr int kSubBlock = 128;
+            // Process in ultra-smooth 64-sample (~1.3ms) sub-blocks for artifact-free vocal transitions
+            constexpr int kSubBlock = 64;
             float* regPtr = tempRegionBuffer.getWritePointer(0);
             for (int off = 0; off < count; off += kSubBlock) {
                 const int subLen = std::min(kSubBlock, count - off);

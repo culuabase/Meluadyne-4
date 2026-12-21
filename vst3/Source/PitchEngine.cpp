@@ -691,13 +691,14 @@ std::vector<NoteBlob> OfflinePitchEngine::analyzeOfflineClip(const float* sample
 
 void OfflinePitchEngine::prepare(double sampleRate, int /*maxBlockSize*/) {
     sr = sampleRate > 8000.0 ? sampleRate : 44100.0;
-    grainSize = static_cast<int>(std::clamp(sr * 0.028, 512.0, 1536.0));
-    grainSize = std::max(512, (grainSize / 4) * 4);
-    hopSize = std::max(128, grainSize / 4);
-    const int maxAlignShift = std::min(static_cast<int>(sr * 0.004), hopSize);
-    fixedCenterLag = grainSize + maxAlignShift + 8;
+    // Higher-resolution 36ms grain with ~83% overlap (hop = grain/6) eliminates robotic/metallic buzz
+    grainSize = static_cast<int>(std::clamp(sr * 0.036, 768.0, 2048.0));
+    grainSize = std::max(768, (grainSize / 6) * 6);
+    hopSize = std::max(128, grainSize / 6);
+    const int maxAlignShift = std::min(static_cast<int>(sr * 0.0055), hopSize);
+    fixedCenterLag = grainSize + maxAlignShift + 12;
     fixedDryDelay = fixedCenterLag + grainSize / 2;
-    ringSize = std::max(8192, fixedDryDelay + grainSize * 3);
+    ringSize = std::max(16384, fixedDryDelay + grainSize * 3);
 
     inputRing.assign(static_cast<size_t>(ringSize), 0.0f);
     outputRing.assign(static_cast<size_t>(ringSize), 0.0f);
@@ -722,10 +723,12 @@ void OfflinePitchEngine::reset() {
     smoothedGainLin = 1.0f;
     smoothedWetMix = 0.0f;
     lastFormant = 999.0f;
+    lastLpHz = 0.0f;
     lastDetectedMidi = 0.0f;
     lastTargetMidi = 0.0f;
     x1 = x2 = y1 = y2 = 0.0f;
-    lpState = 0.0f;
+    px1 = px2 = py1 = py2 = 0.0f;
+    lx1 = lx2 = ly1 = ly2 = 0.0f;
 }
 
 float OfflinePitchEngine::sampleRingCubic(const float* ring, float index) const noexcept {
@@ -750,14 +753,13 @@ float OfflinePitchEngine::sampleRingCubic(const float* ring, float index) const 
 }
 
 int OfflinePitchEngine::findAlignedGrainOffset(int nominalCenter, int outBase, float pitchRatio, int maxShift) const noexcept {
-    const int ovLen = std::min(96, hopSize);
+    // Two-stage fine phase correlation (coarse step 2 -> exact ±2 refinement step 1)
+    const int ovLen = std::min(192, hopSize * 2);
     const float halfG = static_cast<float>(grainSize) * 0.5f;
-    int bestOff = 0;
-    float bestCorr = -1.0e9f;
 
-    for (int off = -maxShift; off <= maxShift; off += 4) {
+    auto scoreAt = [&](int off, int kStep) -> float {
         float dot = 0.0f, eA = 0.0f, eB = 0.0f;
-        for (int k = 0; k < ovLen; k += 4) {
+        for (int k = 0; k < ovLen; k += kStep) {
             const int dst = (outBase + k) % ringSize;
             const float nrm = normRing[static_cast<size_t>(dst)];
             const float prevSample = nrm > 1.0e-4f ? outputRing[static_cast<size_t>(dst)] / nrm : 0.0f;
@@ -770,7 +772,22 @@ int OfflinePitchEngine::findAlignedGrainOffset(int nominalCenter, int outBase, f
             eB += candSample * candSample;
         }
         const float denom = std::sqrt(eA * eB);
-        const float corr = denom > 1.0e-9f ? dot / denom : 0.0f;
+        return denom > 1.0e-9f ? dot / denom : 0.0f;
+    };
+
+    int bestOff = 0;
+    float bestCorr = -1.0e9f;
+    for (int off = -maxShift; off <= maxShift; off += 2) {
+        const float corr = scoreAt(off, 3);
+        if (corr > bestCorr) {
+            bestCorr = corr;
+            bestOff = off;
+        }
+    }
+    const int fLo = std::max(-maxShift, bestOff - 2);
+    const int fHi = std::min(maxShift, bestOff + 2);
+    for (int off = fLo; off <= fHi; ++off) {
+        const float corr = scoreAt(off, 2);
         if (corr > bestCorr) {
             bestCorr = corr;
             bestOff = off;
@@ -831,26 +848,32 @@ float OfflinePitchEngine::detectYin(const float* ring, int wIdx, int windowSize)
 
 void OfflinePitchEngine::updateFormantFilter(float formantSemitones) {
     const float amt = std::clamp(formantSemitones / 12.0f, -1.0f, 1.0f);
-    const float fc = amt >= 0.0f ? 1150.0f : 950.0f;
-    const float w0 = 2.0f * kPi * fc / static_cast<float>(sr);
-    const float A = std::pow(10.0f, (amt * 5.5f) / 20.0f);
-    const float alpha = std::sin(w0) * 0.70710678f;
-    const float cw = std::cos(w0);
-    const float sqA = std::sqrt(A);
-
-    const float a0 = (A + 1.0f) - (A - 1.0f) * cw + 2.0f * sqA * alpha;
-    b0 = (A * ((A + 1.0f) + (A - 1.0f) * cw + 2.0f * sqA * alpha)) / a0;
-    b1 = (-2.0f * A * ((A - 1.0f) + (A + 1.0f) * cw)) / a0;
-    b2 = (A * ((A + 1.0f) + (A - 1.0f) * cw - 2.0f * sqA * alpha)) / a0;
-    a1 = (2.0f * ((A - 1.0f) - (A + 1.0f) * cw)) / a0;
-    a2 = ((A + 1.0f) - (A - 1.0f) * cw - 2.0f * sqA * alpha) / a0;
+    auto calcShelf = [&](float fc, float gainDb, float& ob0, float& ob1, float& ob2, float& oa1, float& oa2) {
+        const float w0 = 2.0f * kPi * std::clamp(fc, 120.0f, static_cast<float>(sr) * 0.42f) / static_cast<float>(sr);
+        const float A = std::pow(10.0f, gainDb / 40.0f);
+        const float alpha = std::sin(w0) * 0.70710678f;
+        const float cw = std::cos(w0);
+        const float sqA = std::sqrt(A);
+        const float a0 = (A + 1.0f) - (A - 1.0f) * cw + 2.0f * sqA * alpha;
+        ob0 = (A * ((A + 1.0f) + (A - 1.0f) * cw + 2.0f * sqA * alpha)) / a0;
+        ob1 = (-2.0f * A * ((A - 1.0f) + (A + 1.0f) * cw)) / a0;
+        ob2 = (A * ((A + 1.0f) + (A - 1.0f) * cw - 2.0f * sqA * alpha)) / a0;
+        oa1 = (2.0f * ((A - 1.0f) - (A + 1.0f) * cw)) / a0;
+        oa2 = ((A + 1.0f) - (A - 1.0f) * cw - 2.0f * sqA * alpha) / a0;
+    };
+    // Dual-band vocal tract shelf matching Web renderer.ts for richer, natural tone
+    calcShelf(amt >= 0.0f ? 1280.0f : 980.0f, amt * 6.8f, b0, b1, b2, a1, a2);
+    calcShelf(amt >= 0.0f ? 2900.0f : 2400.0f, amt * 2.2f, pb0, pb1, pb2, pa1, pa2);
 }
 
 float OfflinePitchEngine::processFormantSample(float x) {
     const float y = b0 * x + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2;
     x2 = x1; x1 = x;
     y2 = y1; y1 = y;
-    return y;
+    const float z = pb0 * y + pb1 * px1 + pb2 * px2 - pa1 * py1 - pa2 * py2;
+    px2 = px1; px1 = y;
+    py2 = py1; py1 = z;
+    return z;
 }
 
 void OfflinePitchEngine::process(float* buffer, int numSamples, const PitchParams& params,
@@ -959,13 +982,30 @@ void OfflinePitchEngine::process(float* buffer, int numSamples, const PitchParam
             wet = processFormantSample(wet);
         }
 
-        // Smooth anti-aliasing blend for extreme downward/upward pitch shifts
-        const float lpMix = std::clamp((std::abs(smoothedShiftSemitones) - 4.0f) / 4.0f, 0.0f, 1.0f);
-        if (lpMix > 0.001f) {
-            lpState = lpState + 0.72f * (wet - lpState);
-            wet = wet * (1.0f - lpMix) + lpState * lpMix;
+        // Smooth 2-pole Butterworth anti-aliasing low-pass for large shifts (>= 5 st)
+        const float absShift = std::abs(smoothedShiftSemitones);
+        if (absShift >= 5.0f) {
+            const float targetFc = std::clamp(13500.0f - (absShift - 5.0f) * 320.0f, 8400.0f, 13500.0f);
+            if (std::abs(targetFc - lastLpHz) > 80.0f) {
+                const float w0 = 2.0f * kPi * std::min(targetFc, static_cast<float>(sr) * 0.44f) / static_cast<float>(sr);
+                const float cw = std::cos(w0);
+                const float alpha = std::sin(w0) * 0.70710678f;
+                const float a0 = 1.0f + alpha;
+                lb0 = ((1.0f - cw) * 0.5f) / a0;
+                lb1 = (1.0f - cw) / a0;
+                lb2 = lb0;
+                la1 = (-2.0f * cw) / a0;
+                la2 = (1.0f - alpha) / a0;
+                lastLpHz = targetFc;
+            }
+            const float lpOut = lb0 * wet + lb1 * lx1 + lb2 * lx2 - la1 * ly1 - la2 * ly2;
+            lx2 = lx1; lx1 = wet;
+            ly2 = ly1; ly1 = lpOut;
+            const float lpMix = std::clamp((absShift - 5.0f) / 3.0f, 0.0f, 1.0f);
+            wet = wet * (1.0f - lpMix) + lpOut * lpMix;
         } else {
-            lpState = wet;
+            lx1 = lx2 = wet;
+            ly1 = ly2 = wet;
         }
 
         smoothedGainLin += (targetGainLin - smoothedGainLin) * 0.008f;
@@ -973,7 +1013,10 @@ void OfflinePitchEngine::process(float* buffer, int numSamples, const PitchParam
 
         float out = (dryDelayed * (1.0f - smoothedWetMix) + wet * smoothedWetMix) * smoothedGainLin;
         if (!std::isfinite(out)) out = 0.0f;
-        buffer[i] = std::clamp(out, -1.5f, 1.5f);
+        // Soft-knee tanh ceiling limiter prevents digital crackle on boosted notes
+        if (out > 0.94f) out = 0.94f + 0.06f * std::tanh((out - 0.94f) / 0.06f);
+        else if (out < -0.94f) out = -0.94f + 0.06f * std::tanh((out + 0.94f) / 0.06f);
+        buffer[i] = out;
         writePos = (writePos + 1) % ringSize;
     }
 }

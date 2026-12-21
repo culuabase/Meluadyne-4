@@ -3,6 +3,7 @@ import {
   Activity,
   Clock,
   Download,
+  Keyboard,
   Mic,
   PanelLeft,
   Play,
@@ -21,6 +22,12 @@ import {
   VIBRATO_PRESETS,
 } from '../audio/renderer';
 import { CanvasTheme, PitchNote, ScaleType, TimeGrid, ToolMode, VibratoParams } from '../types/pitch';
+import {
+  DEFAULT_TOOL_SHORTCUTS,
+  formatShortcutKey,
+  TOOL_SHORTCUT_META,
+  ToolShortcutMap,
+} from '../types/shortcuts';
 import {
   formatCents,
   getCentsDeviation,
@@ -68,6 +75,8 @@ interface MelodyneToolbarProps {
   onBakeVibratoToDraw: (params: VibratoParams) => void;
   onExportWav: () => void;
   onOpenVstExport: () => void;
+  toolShortcuts: ToolShortcutMap;
+  onToolShortcutsChange: (next: ToolShortcutMap) => void;
 }
 
 const PRIMARY_TOOLS: Array<{ id: ToolMode; label: string; key: string }> = [
@@ -118,8 +127,11 @@ export const MelodyneToolbar: React.FC<MelodyneToolbarProps> = ({
   onBakeVibratoToDraw,
   onExportWav,
   onOpenVstExport,
+  toolShortcuts,
+  onToolShortcutsChange,
 }) => {
-  const [openMacro, setOpenMacro] = useState<'pitch' | 'time' | 'level' | 'vibrato' | null>(null);
+  const [openMacro, setOpenMacro] = useState<'pitch' | 'time' | 'level' | 'vibrato' | 'shortcuts' | null>(null);
+  const [capturingTool, setCapturingTool] = useState<ToolMode | null>(null);
   const [pitchCenter, setPitchCenter] = useState(85);
   const [pitchDrift, setPitchDrift] = useState(65);
   const [timeQuant, setTimeQuant] = useState(75);
@@ -339,7 +351,7 @@ export const MelodyneToolbar: React.FC<MelodyneToolbarProps> = ({
               <button
                 key={item.id}
                 onClick={() => onToolChange(item.id)}
-                title={`${item.label} (${item.key})`}
+                title={`${item.label} (${formatShortcutKey(toolShortcuts[item.id])})`}
                 className={`h-full w-[27px] flex items-center justify-center shrink-0 transition-colors ${
                   idx > 0 ? (isClassic ? 'border-l border-[#abafb7]' : 'border-l border-[#343946]') : ''
                 } ${
@@ -459,6 +471,17 @@ export const MelodyneToolbar: React.FC<MelodyneToolbarProps> = ({
         </button>
 
         {installButton}
+
+        <button
+          onClick={() => {
+            setCapturingTool(null);
+            setOpenMacro(openMacro === 'shortcuts' ? null : 'shortcuts');
+          }}
+          title="Cài đặt phím tắt công cụ (Shortcuts)"
+          className={iconBtnCls(openMacro === 'shortcuts')}
+        >
+          <Keyboard className="w-3.5 h-3.5" />
+        </button>
 
         <button
           onClick={onOpenVstExport}
@@ -805,6 +828,86 @@ export const MelodyneToolbar: React.FC<MelodyneToolbarProps> = ({
           </div>
         );
       })()}
+      {openMacro === 'shortcuts' && (
+        <div
+          className="absolute right-2.5 top-full mt-1.5 z-50 w-[310px] rounded-[3px] border border-[#3c414d] bg-[#1e2026] p-3.5 shadow-2xl space-y-2.5 text-[#e6e8ec]"
+          onKeyDown={(e) => {
+            if (!capturingTool) return;
+            e.preventDefault();
+            e.stopPropagation();
+            if (e.key === 'Escape') {
+              setCapturingTool(null);
+              return;
+            }
+            if (e.key.length === 1 && /^[a-zA-Z0-9]$/.test(e.key)) {
+              const pressed = e.key.toLowerCase();
+              const prevKey = toolShortcuts[capturingTool];
+              const next: ToolShortcutMap = { ...toolShortcuts };
+              // Swap key cleanly if already assigned to another tool
+              for (const item of TOOL_SHORTCUT_META) {
+                if (item.id !== capturingTool && next[item.id] === pressed) {
+                  next[item.id] = prevKey;
+                }
+              }
+              next[capturingTool] = pressed;
+              onToolShortcutsChange(next);
+              setCapturingTool(null);
+            }
+          }}
+        >
+          <div className="flex items-center justify-between">
+            <h3 className="text-xs font-semibold text-white flex items-center gap-1.5">
+              <Keyboard className="w-3.5 h-3.5 text-[#e67e32]" />
+              Phím tắt công cụ (Shortcuts)
+            </h3>
+            <span className="text-[10.5px] text-[#8b92a1]">Bấm ô để gán</span>
+          </div>
+          <div className="max-h-[310px] overflow-y-auto space-y-1 pr-0.5">
+            {TOOL_SHORTCUT_META.map((item) => {
+              const isCap = capturingTool === item.id;
+              return (
+                <div
+                  key={item.id}
+                  className="flex items-center justify-between rounded-[2px] border border-[#2d323e] bg-[#252831] px-2.5 py-1.5 text-[11px]"
+                >
+                  <span className="text-[#cfd4de] truncate pr-2">{item.label}</span>
+                  <button
+                    autoFocus={isCap}
+                    onClick={() => setCapturingTool(isCap ? null : item.id)}
+                    className={`min-w-[54px] h-[22px] px-2 rounded-[2px] font-mono text-[10.5px] font-semibold transition-colors ${
+                      isCap
+                        ? 'bg-[#e67e32] text-[#131417] border border-[#f59f56]'
+                        : 'bg-[#191b20] text-white border border-[#3e4454] hover:border-[#e67e32]'
+                    }`}
+                  >
+                    {isCap ? 'Phím...' : formatShortcutKey(toolShortcuts[item.id])}
+                  </button>
+                </div>
+              );
+            })}
+          </div>
+          <div className="flex items-center justify-between pt-1.5 border-t border-[#2d323e]">
+            <button
+              onClick={() => {
+                onToolShortcutsChange({ ...DEFAULT_TOOL_SHORTCUTS });
+                setCapturingTool(null);
+              }}
+              className="px-2.5 py-1 rounded-[2px] border border-[#444a5a] bg-[#282c36] text-[10.5px] text-[#cfd4de] hover:border-white"
+            >
+              Mặc định
+            </button>
+            <button
+              onClick={() => {
+                setCapturingTool(null);
+                setOpenMacro(null);
+              }}
+              className="px-3 py-1 rounded-[2px] bg-[#e67e32] text-[#131417] text-[11px] font-semibold hover:bg-[#f09045]"
+            >
+              Đóng
+            </button>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

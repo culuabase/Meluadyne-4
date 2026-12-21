@@ -231,6 +231,7 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
   const [hoveredTransitionId, setHoveredTransitionId] = useState<string | null>(null);
   const [blobScale, setBlobScale] = useState<number>(1.0);
   const [zoomPivot, setZoomPivot] = useState<{ x: number; y: number } | null>(null);
+  const [isGrabbing, setIsGrabbing] = useState<boolean>(false);
   const dragRef = useRef<DragState | null>(null);
   const freehandPtsRef = useRef<CustomCurveNode[]>([]);
   const worldStrokeRef = useRef<Array<{ time: number; midi: number }>>([]);
@@ -1494,6 +1495,27 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
     const y = e.clientY - rect.top;
     e.currentTarget.setPointerCapture(e.pointerId);
 
+    // Cubase-style middle-mouse drag panning from ANY tool with closed grabbing-hand cursor
+    if (e.button === 1) {
+      e.preventDefault();
+      setIsGrabbing(true);
+      dragRef.current = {
+        kind: 'pan',
+        startX: x,
+        startY: y,
+        pointerX: x,
+        pointerY: y,
+        startScrollLeft: scrollLeft,
+        startScrollTop: scrollTop,
+        initialNotes: new Map(),
+        primaryId: null,
+        fineMode: false,
+        lastAuditionMidi: null,
+        hasMutated: false,
+      };
+      return;
+    }
+
     if (tool === 'zoom' && x >= KEYBOARD_WIDTH && y >= RULER_HEIGHT) {
       const anchorTime = Math.max(0, screenXToTime(x));
       const anchorMidi = screenYToMidi(y);
@@ -1521,6 +1543,7 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
     }
 
     if (tool === 'pan') {
+      setIsGrabbing(true);
       dragRef.current = {
         kind: 'pan',
         startX: x,
@@ -1940,7 +1963,8 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
         if (drag.kind === 'move-pitch') {
           const deltaSemi = -dy / pxPerSemitone;
           const rawMidi = clamp(init.targetMidi + deltaSemi, MIDI_MIN, MIDI_MAX);
-          const targetMidi = fine
+          // Alt held = free continuous micro-pitch; Scale Lock ON = snap to scale; OFF = chromatic semitones
+          const targetMidi = e.altKey
             ? rawMidi
             : snapToScale
               ? snapMidiToScale(rawMidi, keyRoot, scaleType)
@@ -2157,10 +2181,12 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
         );
       }
       setZoomPivot(null);
+      setIsGrabbing(false);
       dragRef.current = null;
       setDragLabel(null);
       return;
     }
+    if (isGrabbing) setIsGrabbing(false);
     if (drag && drag.hasMutated) {
       const labelMap: Record<DragKind, string> = {
         'move-pitch': 'Chỉnh cao độ nốt',
@@ -2337,11 +2363,13 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
     pointerPos !== null &&
     (tool === 'pitch' || (dragRef.current && dragRef.current.kind === 'move-pitch'));
 
-  const canvasCursor = showPitchBlobCursor || showTransitionCursor
-    ? 'none'
-    : hoveredNode
-      ? 'ns-resize'
-      : getToolCursorCss(tool);
+  const canvasCursor = isGrabbing
+    ? 'grabbing'
+    : showPitchBlobCursor || showTransitionCursor
+      ? 'none'
+      : hoveredNode
+        ? 'ns-resize'
+        : getToolCursorCss(tool);
 
   return (
     <div
@@ -2361,6 +2389,9 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
         onPointerLeave={() => setPointerPos(null)}
         onDoubleClick={handleDoubleClick}
         onWheel={handleWheel}
+        onAuxClick={(e) => {
+          if (e.button === 1) e.preventDefault();
+        }}
         onContextMenu={(e) => {
           e.preventDefault();
         }}

@@ -541,6 +541,7 @@ function refineLocalPeriod(
 
   let bestLag = Math.round(priorPeriod);
   let bestScore = -1;
+  const scoreBuf = new Float32Array(pHi - pLo + 1);
   const stride = winLen > 300 ? 2 : 1;
 
   for (let lag = pLo; lag <= pHi; lag++) {
@@ -559,14 +560,28 @@ function refineLocalPeriod(
     // Slight Gaussian prior preference keeps lag from jumping to sub-harmonics
     const rel = (lag - priorPeriod) / priorPeriod;
     const score = corr * (1 - 0.14 * rel * rel);
+    scoreBuf[lag - pLo] = score;
     if (score > bestScore) {
       bestScore = score;
       bestLag = lag;
     }
   }
 
+  // Parabolic sub-sample lag refinement removes cyclic pitch stepping on sustained vowels
+  let refinedLag = bestLag;
+  const idx = bestLag - pLo;
+  if (idx > 0 && idx < scoreBuf.length - 1) {
+    const s0 = scoreBuf[idx - 1];
+    const s1 = scoreBuf[idx];
+    const s2 = scoreBuf[idx + 1];
+    const denom = 2 * (2 * s1 - s0 - s2);
+    if (Math.abs(denom) > 1e-6) {
+      refinedLag = bestLag + clamp((s2 - s0) / denom, -0.5, 0.5);
+    }
+  }
+
   return {
-    period: clamp(bestLag, minPeriod, maxPeriod),
+    period: clamp(refinedLag, minPeriod, maxPeriod),
     clarity: clamp(bestScore, 0, 1),
   };
 }
@@ -869,7 +884,7 @@ export function renderEditedAudioBuffer(
             const tNorm = noteOutLen > 1 ? clamp(synPos / (noteOutLen - 1), 0, 1) : 0;
             const rawShift = evaluateNotePitchOffset(note, tNorm, prevNote, nextNote);
             // Smooth rapid frame-to-frame pitch jitter gently so extreme shifts stay silky
-            const semitoneShift = clamp(lastShift * 0.2 + rawShift * 0.8, -24, 24);
+            const semitoneShift = clamp(lastShift * 0.15 + rawShift * 0.85, -24, 24);
             lastShift = semitoneShift;
             const pitchRatio = Math.pow(2, semitoneShift / 12);
 
@@ -892,10 +907,9 @@ export function renderEditedAudioBuffer(
               halfWin = clamp(T0 * overlapTrim, T_syn * 1.04, T0 * 1.06);
             } else {
               // Downward shift: keep Hann window covering T_syn (zero amplitude gaps / buzz),
-              // while capping inGrainRate <= 1.19 * pitchRatio so the neighbor original glottal
-              // pulse is fully attenuated by the Hann tail (eliminates ghost pitch & gravelly flutter!).
-              inGrainRate = clamp(1.19 * pitchRatio, 0.5, 1.0);
-              halfWin = T_syn * 1.04;
+              // while capping inGrainRate <= 1.12 * pitchRatio to eliminate ghost pitch & flutter.
+              inGrainRate = clamp(1.12 * pitchRatio, 0.48, 1.0);
+              halfWin = T_syn * 1.05;
             }
 
             rateSum += inGrainRate;
@@ -976,11 +990,11 @@ export function renderEditedAudioBuffer(
     }
   }
 
-  // Gentle soft limiter to avoid digital clipping after positive note gain boosts
+  // Gentle soft-knee tanh ceiling limiter to prevent digital clipping after boosts
   for (let i = 0; i < outLen; i++) {
     const x = out[i];
-    if (x > 0.96) out[i] = 0.96 + 0.04 * Math.tanh((x - 0.96) / 0.04);
-    else if (x < -0.96) out[i] = -0.96 + 0.04 * Math.tanh((x + 0.96) / 0.04);
+    if (x > 0.94) out[i] = 0.94 + 0.06 * Math.tanh((x - 0.94) / 0.06);
+    else if (x < -0.94) out[i] = -0.94 + 0.06 * Math.tanh((x + 0.94) / 0.06);
   }
 
   return outBuffer;

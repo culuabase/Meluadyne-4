@@ -28,6 +28,12 @@ import {
   ToolMode,
   VibratoParams,
 } from './types/pitch';
+import {
+  loadToolShortcuts,
+  saveToolShortcuts,
+  TOOL_SHORTCUT_META,
+  ToolShortcutMap,
+} from './types/shortcuts';
 import { clamp, getGridStepSeconds, snapMidiToScale } from './utils/musicTheory';
 
 const PREFS_STORAGE_KEY = 'toneblob_studio_prefs_v1';
@@ -96,6 +102,12 @@ export default function App() {
   const [noteAuditionEnabled, setNoteAuditionEnabled] = useState<boolean>(
     initialPrefs.noteAuditionEnabled ?? true
   );
+  const [toolShortcuts, setToolShortcuts] = useState<ToolShortcutMap>(() => loadToolShortcuts());
+
+  const handleToolShortcutsChange = useCallback((next: ToolShortcutMap) => {
+    setToolShortcuts(next);
+    saveToolShortcuts(next);
+  }, []);
 
   // Transport State
   const [playheadTime, setPlayheadTime] = useState<number>(0);
@@ -692,25 +704,20 @@ export default function App() {
           e.preventDefault();
           handleDeleteSelected();
         }
-      } else if (e.key === '1') setTool('main');
-      else if (e.key === '2') setTool('pitch');
-      else if (e.key === '3') setTool('formant');
-      else if (e.key === '4') setTool('amplitude');
-      else if (e.key === '5') setTool('timing');
-      else if (e.key === '6') setTool('split');
-      else if (e.key === '7' || e.key.toLowerCase() === 'l') setTool('draw');
-      else if (e.key.toLowerCase() === 'm') setTool('modulation');
-      else if (e.key.toLowerCase() === 'd') setTool('drift');
-      else if (e.key.toLowerCase() === 'f') setTool('fade');
-      else if (e.key.toLowerCase() === 's' && !e.ctrlKey && !e.metaKey) setTool('sibilant');
-      else if (e.key.toLowerCase() === 'a' && !e.ctrlKey && !e.metaKey) setTool('attack');
-      else if (e.key.toLowerCase() === 'h') setTool('pan');
-      else if (e.key.toLowerCase() === 'z' && !e.ctrlKey && !e.metaKey) setTool('zoom');
+      } else if (!e.ctrlKey && !e.metaKey && !e.altKey) {
+        const k = e.key.toLowerCase();
+        for (const item of TOOL_SHORTCUT_META) {
+          if (toolShortcuts[item.id] === k) {
+            setTool(item.id);
+            break;
+          }
+        }
+      }
     };
 
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [handleDeleteSelected, handleRedo, handleTogglePlay, handleUndo, notes, selectedIds.size]);
+  }, [handleDeleteSelected, handleRedo, handleTogglePlay, handleUndo, notes, selectedIds.size, toolShortcuts]);
 
   // Drag & Drop audio file support
   const handleDragOver = (e: React.DragEvent) => {
@@ -821,6 +828,8 @@ export default function App() {
         onBakeVibratoToDraw={handleBakeVibratoToDraw}
         onExportWav={handleExportWav}
         onOpenVstExport={() => setVstModalOpen(true)}
+        toolShortcuts={toolShortcuts}
+        onToolShortcutsChange={handleToolShortcutsChange}
       />
 
       {/* Main Editor Row: Matte Cool-Gray Track List Rail + Full-Width Pitch Canvas (no Quick Info panel!) */}

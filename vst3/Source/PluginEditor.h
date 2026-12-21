@@ -108,6 +108,26 @@ private:
     void openTimeMacroPopup();
     void openLevelMacroPopup();
     void openVibratoPopup();
+    void openShortcutsPanel();
+    void loadShortcuts();
+    void saveShortcuts() const;
+    void resetShortcuts();
+    void closeAllFloatingPanels() noexcept;
+    juce::Rectangle<float> getShortcutsToggleRect() const noexcept;
+    juce::Rectangle<float> getPitchPanelBounds() const noexcept;
+    juce::Rectangle<float> getPitchSliderRect(int index) const noexcept;
+    juce::Rectangle<float> getPitchFooterBtnRect(int index) const noexcept;
+    void paintPitchMacroPanel(juce::Graphics& g, int selectedCount) const;
+    void applyPitchMacro();
+    juce::Rectangle<float> getLevelPanelBounds() const noexcept;
+    juce::Rectangle<float> getLevelSliderRect(int index) const noexcept;
+    juce::Rectangle<float> getLevelFooterBtnRect(int index) const noexcept;
+    void paintLevelMacroPanel(juce::Graphics& g, int selectedCount) const;
+    void applyLevelMacro();
+    juce::Rectangle<float> getShortcutsPanelBounds() const noexcept;
+    juce::Rectangle<float> getShortcutRowRect(int index) const noexcept;
+    juce::Rectangle<float> getShortcutFooterBtnRect(int index) const noexcept;
+    void paintShortcutsPanel(juce::Graphics& g) const;
     void drawToolIcon(juce::Graphics& g, ToolMode t, juce::Rectangle<float> r, juce::Colour col,
                       float strokeBoost = 0.0f) const;
     void drawOrganicBlobPath(juce::Path& path, float x, float width, float cy, float maxHalfH,
@@ -181,6 +201,7 @@ private:
 
     ToolMode activeTool = ToolMode::Pitch;
     juce::MouseCursor toolCursors[14];
+    juce::MouseCursor grabbingHandCursor;
     bool toolCursorsReady = false;
     bool showTrackRail = true;
     bool darkMode = false;
@@ -219,6 +240,28 @@ private:
     int activeVibSlider = -1;
     int hoveredVibBtn = -1; // 0..4 presets, 10=bake, 11=close, 12=apply
 
+    // Interactive Correct Pitch Macro panel (matching screenshot)
+    bool pitchPanelOpen = false;
+    float pitchMacroCenter = 85.0f;
+    float pitchMacroDrift = 65.0f;
+    int activePitchSlider = -1;
+    int hoveredPitchBtn = -1; // 0=close, 1=apply
+
+    // Interactive Leveling Macro panel (matching screenshot)
+    bool levelPanelOpen = false;
+    float lvlSoftBoostPct = 50.0f;
+    float lvlLoudCutPct = 50.0f;
+    float lvlSibilantDb = 0.0f;
+    int activeLevelSlider = -1;
+    int hoveredLevelBtn = -1; // 0=close, 1=apply
+
+    // Configurable Keyboard Shortcuts panel (persisted via juce::PropertiesFile)
+    bool shortcutsPanelOpen = false;
+    char toolKeys[14] = { '1', '2', '3', '4', '5', '6', 'h', 'm', '7', 'f', 'a', 'z', 'd', 's' };
+    int capturingToolIdx = -1;
+    int hoveredShortcutIdx = -1;
+    int hoveredShortcutBtn = -1; // 0=reset, 1=close
+
     // Right-click hold-drag-release palette
     bool paletteOpen = false;
     bool paletteDragged = false;
@@ -250,6 +293,8 @@ private:
         DrawCurve,
         DragCurveNode,
         VibSlider,
+        PitchSlider,
+        LevelSlider,
         Pan,
         ZoomDrag,
         CornerZoom,

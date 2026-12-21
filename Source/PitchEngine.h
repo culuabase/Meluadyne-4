@@ -132,7 +132,13 @@ private:
 
     float b0 = 1.0f, b1 = 0.0f, b2 = 0.0f, a1 = 0.0f, a2 = 0.0f;
     float x1 = 0.0f, x2 = 0.0f, y1 = 0.0f, y2 = 0.0f;
-    float lpState = 0.0f;
+    // Secondary upper-formant presence shelf (~2.8 kHz) for natural vocal tract tone
+    float pb0 = 1.0f, pb1 = 0.0f, pb2 = 0.0f, pa1 = 0.0f, pa2 = 0.0f;
+    float px1 = 0.0f, px2 = 0.0f, py1 = 0.0f, py2 = 0.0f;
+    // Clean 2-pole Butterworth anti-aliasing low-pass for larger shifts
+    float lb0 = 1.0f, lb1 = 0.0f, lb2 = 0.0f, la1 = 0.0f, la2 = 0.0f;
+    float lx1 = 0.0f, lx2 = 0.0f, ly1 = 0.0f, ly2 = 0.0f;
+    float lastLpHz = 0.0f;
 };
 
 } // namespace toneblob
