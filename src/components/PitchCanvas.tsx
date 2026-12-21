@@ -39,12 +39,17 @@ interface PitchCanvasProps {
   playheadTime: number;
   isPlaying: boolean;
   isBypassed: boolean;
+  showOriginalNotes: boolean;
   loopRange: [number, number] | null;
   onSelectNotes: (ids: Set<string>) => void;
   onNotesChange: (nextNotes: PitchNote[], commitHistory?: boolean, label?: string) => void;
   onSplitNote: (noteId: string, timelineTime: number) => void;
+  onMergeNotes: (leftId: string, rightId: string) => void;
   onSeek: (time: number) => void;
   onAuditionMidi: (midi: number) => void;
+  onStartHoldAudition: (midi: number) => void;
+  onUpdateHoldAudition: (midi: number) => void;
+  onStopHoldAudition: () => void;
   onZoomChange: (nextPxPerSec: number, nextPxPerSemi: number) => void;
   onOpenContextPalette: (screenX: number, screenY: number) => void;
   onDoubleClickEmpty?: (time: number) => void;
@@ -205,12 +210,17 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
   playheadTime,
   isPlaying,
   isBypassed,
+  showOriginalNotes,
   loopRange,
   onSelectNotes,
   onNotesChange,
   onSplitNote,
+  onMergeNotes,
   onSeek,
   onAuditionMidi,
+  onStartHoldAudition,
+  onUpdateHoldAudition,
+  onStopHoldAudition,
   onZoomChange,
   onOpenContextPalette,
   onDoubleClickEmpty,
@@ -222,6 +232,7 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
   const [scrollTop, setScrollTop] = useState(0);
   const [hoveredId, setHoveredId] = useState<string | null>(null);
   const [hoverSplitPos, setHoverSplitPos] = useState<{ noteId: string; x: number } | null>(null);
+  const [hoverMergeSeam, setHoverMergeSeam] = useState<{ leftId: string; rightId: string; x: number; yMid: number } | null>(null);
   const [dragLabel, setDragLabel] = useState<{ x: number; y: number; text: string } | null>(null);
   const [pointerPos, setPointerPos] = useState<{ x: number; y: number } | null>(null);
   const [draftCurve, setDraftCurve] = useState<{ noteId: string; nodes: CustomCurveNode[] } | null>(null);
@@ -229,7 +240,21 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
   const [worldStroke, setWorldStroke] = useState<Array<{ time: number; midi: number }> | null>(null);
   const [hoveredNode, setHoveredNode] = useState<{ noteId: string; index: number } | null>(null);
   const [hoveredTransitionId, setHoveredTransitionId] = useState<string | null>(null);
-  const [blobScale, setBlobScale] = useState<number>(1.0);
+  const [blobScale, setBlobScale] = useState<number>(() => {
+    try {
+      const saved = Number(localStorage.getItem('meluadyne_blob_scale_v1'));
+      return Number.isFinite(saved) && saved >= 0.4 && saved <= 2.4 ? saved : 1.0;
+    } catch {
+      return 1.0;
+    }
+  });
+  useEffect(() => {
+    try {
+      localStorage.setItem('meluadyne_blob_scale_v1', String(blobScale));
+    } catch {
+      // Ignore quota errors
+    }
+  }, [blobScale]);
   const [zoomPivot, setZoomPivot] = useState<{ x: number; y: number } | null>(null);
   const [isGrabbing, setIsGrabbing] = useState<boolean>(false);
   const dragRef = useRef<DragState | null>(null);
@@ -337,11 +362,13 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
         if (x < Math.min(ax, bx) - 10 || x > Math.max(ax, bx) + 10) continue;
         for (let s = 0; s <= 18; s++) {
           const t = s / 18;
+          // Only activate transition tool in the MIDDLE section between the two notes (avoid misclicks near note heads/tails)
+          if (t < 0.3 || t > 0.7) continue;
           const u = 1 - t;
           const px = u * u * u * ax + 3 * u * u * t * c1x + 3 * u * t * t * c2x + t * t * t * bx;
           const py = u * u * u * ay + 3 * u * u * t * ay + 3 * u * t * t * by + t * t * t * by;
           const dSq = (x - px) ** 2 + (y - py) ** 2;
-          if (dSq <= 12 * 12 && (!best || dSq < best.distSq)) {
+          if (dSq <= 10 * 10 && (!best || dSq < best.distSq)) {
             best = { leftNote: a, rightNote: b, distSq: dSq };
           }
         }
@@ -349,6 +376,29 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
       return best ? { leftNote: best.leftNote, rightNote: best.rightNote } : null;
     },
     [getTransitionArcGeometry, notes]
+  );
+
+  const findAdjacentSeamAt = useCallback(
+    (x: number, y: number): { leftId: string; rightId: string; x: number; yMid: number } | null => {
+      if (x < KEYBOARD_WIDTH || y < RULER_HEIGHT) return null;
+      const sorted = [...notes].sort((p, q) => p.start - q.start);
+      const halfH = Math.max(18, pxPerSemitone * 1.15);
+      for (let i = 0; i < sorted.length - 1; i++) {
+        const a = sorted[i];
+        const b = sorted[i + 1];
+        if (b.start - a.end > 0.12) continue;
+        const seamX = (timeToScreenX(a.end) + timeToScreenX(b.start)) * 0.5;
+        const cyA = midiToScreenY(a.targetMidi);
+        const cyB = midiToScreenY(b.targetMidi);
+        const minY = Math.min(cyA, cyB) - halfH;
+        const maxY = Math.max(cyA, cyB) + halfH;
+        if (Math.abs(x - seamX) <= 9 && y >= minY && y <= maxY) {
+          return { leftId: a.id, rightId: b.id, x: seamX, yMid: (cyA + cyB) * 0.5 };
+        }
+      }
+      return null;
+    },
+    [midiToScreenY, notes, pxPerSemitone, timeToScreenX]
   );
 
   const hitTestNote = useCallback(
@@ -573,7 +623,7 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
     }
 
     // 2.8. Melodyne Gray Metallic Note Target Boxes & Vertical Cut Lines (Pitch & Split tools)
-    if (tool === 'pitch' || tool === 'split') {
+    if (showOriginalNotes && (tool === 'pitch' || tool === 'split')) {
       const boxH = Math.max(10, pxPerSemitone);
       const cutExt = Math.max(9, pxPerSemitone * 0.52);
       for (const note of notes) {
@@ -646,7 +696,7 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
         !isMidiInScale(Math.round(note.targetMidi), keyRoot, scaleType);
 
       // Unclipped Melodyne-style ghost original blob outline when dragged vertically off origMidi
-      if (!isBypassed && !note.isSibilant && Math.abs(note.targetMidi - note.origMidi) > 0.08) {
+      if (showOriginalNotes && !isBypassed && !note.isSibilant && Math.abs(note.targetMidi - note.origMidi) > 0.08) {
         const origCy = midiToScreenY(note.origMidi);
         ctx.save();
         traceOrganicBlobPath(ctx, x, bw, origCy, maxHalfH, note.waveformPeaks, gainScale, flatL, flatR);
@@ -1087,35 +1137,66 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
       ctx.restore();
     }
 
-    // Split (Cut) tool crisp vertical cut guide line extending above & below semitone box
-    for (const note of notes) {
-      if (tool === 'split' && hoverSplitPos && hoverSplitPos.noteId === note.id) {
-        const rowCenter = midiToScreenY(Math.round(note.targetMidi));
-        const cutExt = Math.max(11, pxPerSemitone * 0.62);
-        const yTopCut = rowCenter - pxPerSemitone * 0.5 - cutExt;
-        const yBotCut = rowCenter + pxPerSemitone * 0.5 + cutExt;
-        const sx = hoverSplitPos.x;
-        ctx.save();
-        ctx.strokeStyle = isClassic ? '#1e2228' : '#ffffff';
-        ctx.lineWidth = 1.4;
-        ctx.beginPath();
-        ctx.moveTo(sx, yTopCut);
-        ctx.lineTo(sx, yBotCut);
-        ctx.stroke();
-        ctx.fillStyle = '#e67e32';
-        ctx.beginPath();
-        ctx.moveTo(sx, yTopCut + 4.5);
-        ctx.lineTo(sx - 3.6, yTopCut);
-        ctx.lineTo(sx + 3.6, yTopCut);
-        ctx.closePath();
-        ctx.fill();
-        ctx.beginPath();
-        ctx.moveTo(sx, yBotCut - 4.5);
-        ctx.lineTo(sx - 3.6, yBotCut);
-        ctx.lineTo(sx + 3.6, yBotCut);
-        ctx.closePath();
-        ctx.fill();
-        ctx.restore();
+    // Split (Cut) tool crisp vertical cut guide line OR Merge ("Gộp") highlight on existing adjacent seam
+    if (tool === 'split' && hoverMergeSeam) {
+      const sx = hoverMergeSeam.x;
+      const bandTop = Math.max(RULER_HEIGHT + 4, hoverMergeSeam.yMid - Math.max(24, pxPerSemitone * 1.35));
+      const bandBot = Math.min(h - 4, hoverMergeSeam.yMid + Math.max(24, pxPerSemitone * 1.35));
+      ctx.save();
+      ctx.fillStyle = 'rgba(16, 185, 129, 0.22)';
+      ctx.fillRect(sx - 9, bandTop, 18, bandBot - bandTop);
+      ctx.strokeStyle = '#10b981';
+      ctx.lineWidth = 2;
+      ctx.setLineDash([4, 3]);
+      ctx.beginPath();
+      ctx.moveTo(sx, bandTop);
+      ctx.lineTo(sx, bandBot);
+      ctx.stroke();
+      ctx.setLineDash([]);
+      const badgeW = 36;
+      const badgeH = 18;
+      const bx = sx - badgeW * 0.5;
+      const by = Math.max(RULER_HEIGHT + 4, bandTop - badgeH - 2);
+      ctx.fillStyle = '#059669';
+      ctx.fillRect(bx, by, badgeW, badgeH);
+      ctx.font = '600 10px "Inter", sans-serif';
+      ctx.fillStyle = '#ffffff';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText('Gộp', sx, by + badgeH * 0.5 + 0.5);
+      ctx.textAlign = 'start';
+      ctx.textBaseline = 'alphabetic';
+      ctx.restore();
+    } else {
+      for (const note of notes) {
+        if (tool === 'split' && hoverSplitPos && hoverSplitPos.noteId === note.id) {
+          const rowCenter = midiToScreenY(Math.round(note.targetMidi));
+          const cutExt = Math.max(11, pxPerSemitone * 0.62);
+          const yTopCut = rowCenter - pxPerSemitone * 0.5 - cutExt;
+          const yBotCut = rowCenter + pxPerSemitone * 0.5 + cutExt;
+          const sx = hoverSplitPos.x;
+          ctx.save();
+          ctx.strokeStyle = isClassic ? '#1e2228' : '#ffffff';
+          ctx.lineWidth = 1.4;
+          ctx.beginPath();
+          ctx.moveTo(sx, yTopCut);
+          ctx.lineTo(sx, yBotCut);
+          ctx.stroke();
+          ctx.fillStyle = '#e67e32';
+          ctx.beginPath();
+          ctx.moveTo(sx, yTopCut + 4.5);
+          ctx.lineTo(sx - 3.6, yTopCut);
+          ctx.lineTo(sx + 3.6, yTopCut);
+          ctx.closePath();
+          ctx.fill();
+          ctx.beginPath();
+          ctx.moveTo(sx, yBotCut - 4.5);
+          ctx.lineTo(sx - 3.6, yBotCut);
+          ctx.lineTo(sx + 3.6, yBotCut);
+          ctx.closePath();
+          ctx.fill();
+          ctx.restore();
+        }
       }
     }
 
@@ -1454,6 +1535,7 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
     freehandStroke,
     globalPeaks,
     getTransitionArcGeometry,
+    hoverMergeSeam,
     hoverSplitPos,
     hoveredId,
     hoveredNode,
@@ -1473,6 +1555,7 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
     scrollLeft,
     scrollTop,
     selectedIds,
+    showOriginalNotes,
     timeGrid,
     timeToScreenX,
     tool,
@@ -1641,6 +1724,14 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
       }
     }
 
+    if (tool === 'split') {
+      const seamHit = findAdjacentSeamAt(x, y);
+      if (seamHit) {
+        onMergeNotes(seamHit.leftId, seamHit.rightId);
+        return;
+      }
+    }
+
     const hit = hitTestNote(x, y);
 
     if (hit) {
@@ -1703,7 +1794,7 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
       else if (tool === 'timing') kind = edge === 'left' ? 'resize-left' : edge === 'right' ? 'resize-right' : 'move-time';
       else kind = edge === 'left' ? 'resize-left' : edge === 'right' ? 'resize-right' : 'move-pitch';
 
-      onAuditionMidi(Math.round(note.targetMidi));
+      onStartHoldAudition(Math.round(note.targetMidi));
 
       dragRef.current = {
         kind,
@@ -1786,6 +1877,17 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
       } else {
         setHoveredTransitionId(null);
       }
+      if (tool === 'split') {
+        const seam = findAdjacentSeamAt(x, y);
+        setHoverMergeSeam(seam);
+        if (seam) {
+          setHoverSplitPos(null);
+          setHoveredId(null);
+          return;
+        }
+      } else {
+        setHoverMergeSeam(null);
+      }
       const hit = hitTestNote(x, y);
       setHoveredId(hit ? hit.note.id : null);
       if (tool === 'split' && hit) setHoverSplitPos({ noteId: hit.note.id, x });
@@ -1862,7 +1964,8 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
       const initSemi = drag.startPxPerSemi ?? pxPerSemitone;
       const anchorT = drag.anchorTime ?? Math.max(0, screenXToTime(drag.startX));
       const anchorM = drag.anchorMidi ?? screenYToMidi(drag.startY);
-      const nextPxSec = clamp(initSec * Math.exp(-dx * 0.008), 60, 700);
+      // Right drag zooms IN, left drag zooms OUT (matches Melodyne expectation)
+      const nextPxSec = clamp(initSec * Math.exp(dx * 0.008), 60, 700);
       const nextPxSemi = clamp(initSemi * Math.exp(-dy * 0.008), 12, 56);
       if (Math.hypot(dx, dy) >= 4) {
         drag.hasMutated = true;
@@ -1952,6 +2055,45 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
           }
           return note;
         });
+      } else {
+        updated = notes;
+      }
+    } else if (
+      (drag.kind === 'resize-left' || drag.kind === 'resize-right') &&
+      drag.primaryId &&
+      drag.initialNotes.size === 1
+    ) {
+      const initPrimary = drag.initialNotes.get(drag.primaryId);
+      if (initPrimary) {
+        const dt = dx / pxPerSecond;
+        const minDur = 0.05;
+        const sorted = [...notes].sort((a, b) => a.start - b.start);
+        const sIdx = sorted.findIndex((n) => n.id === drag.primaryId);
+        const prevNote = sIdx > 0 ? sorted[sIdx - 1] : null;
+        const nextNote = sIdx >= 0 && sIdx + 1 < sorted.length ? sorted[sIdx + 1] : null;
+        drag.hasMutated = true;
+
+        if (drag.kind === 'resize-left') {
+          const minStart = prevNote ? prevNote.start + minDur : 0;
+          const nextStart = clamp(initPrimary.start + dt, minStart, initPrimary.end - minDur);
+          updated = notes.map((note) => {
+            if (note.id === drag.primaryId) return { ...note, start: nextStart };
+            if (prevNote && note.id === prevNote.id && nextStart < note.end) {
+              return { ...note, end: nextStart };
+            }
+            return note;
+          });
+        } else {
+          const maxEnd = nextNote ? Math.max(initPrimary.start + minDur, nextNote.end - minDur) : Infinity;
+          const nextEnd = clamp(initPrimary.end + dt, initPrimary.start + minDur, maxEnd);
+          updated = notes.map((note) => {
+            if (note.id === drag.primaryId) return { ...note, end: nextEnd };
+            if (nextNote && note.id === nextNote.id && nextEnd > note.start) {
+              return { ...note, start: nextEnd };
+            }
+            return note;
+          });
+        }
       } else {
         updated = notes;
       }
@@ -2050,7 +2192,7 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
           const rounded = Math.round(p.targetMidi);
           if (rounded !== drag.lastAuditionMidi) {
             drag.lastAuditionMidi = rounded;
-            onAuditionMidi(rounded);
+            onUpdateHoldAudition(rounded);
           }
           setDragLabel({
             x: x + 16,
@@ -2087,6 +2229,7 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
   };
 
   const handlePointerUp = () => {
+    onStopHoldAudition();
     const drag = dragRef.current;
     if (drag && drag.kind === 'draw-freehand') {
       if (drag.primaryId) {
@@ -2243,6 +2386,14 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
       return;
     }
 
+    if (tool === 'split') {
+      const seamHit = findAdjacentSeamAt(x, y);
+      if (seamHit) {
+        onMergeNotes(seamHit.leftId, seamHit.rightId);
+        return;
+      }
+    }
+
     // Double-click a yellow transition arc to reset glide smoothness to calm natural default (20%)
     if (tool === 'pitch') {
       const transHit = hitTestTransitionArc(x, y);
@@ -2367,9 +2518,11 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
     ? 'grabbing'
     : showPitchBlobCursor || showTransitionCursor
       ? 'none'
-      : hoveredNode
-        ? 'ns-resize'
-        : getToolCursorCss(tool);
+      : tool === 'split' && hoverMergeSeam
+        ? 'pointer'
+        : hoveredNode
+          ? 'ns-resize'
+          : getToolCursorCss(tool);
 
   return (
     <div
@@ -2523,7 +2676,7 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
             e.stopPropagation();
             const dx = e.clientX - cd.startX;
             const dy = e.clientY - cd.startY;
-            const nextPxSec = clamp(cd.initPxSec * Math.exp(-dx * 0.008), 60, 700);
+            const nextPxSec = clamp(cd.initPxSec * Math.exp(dx * 0.008), 60, 700);
             const nextPxSemi = clamp(cd.initPxSemi * Math.exp(-dy * 0.008), 12, 56);
             onZoomChange(nextPxSec, nextPxSemi);
             const nextTotalW = Math.max(viewport.width - KEYBOARD_WIDTH, Math.ceil((duration + 1.0) * nextPxSec));

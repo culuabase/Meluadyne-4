@@ -10,6 +10,8 @@ import {
   encodeAudioBufferToWav,
   playReferenceTone,
   renderEditedAudioBuffer,
+  startSustainedReferenceTone,
+  SustainedToneHandle,
 } from './audio/renderer';
 import { FloatingToolPalette } from './components/FloatingToolPalette';
 import { MelodyneMenuBar } from './components/MelodyneMenuBar';
@@ -34,7 +36,7 @@ import {
   TOOL_SHORTCUT_META,
   ToolShortcutMap,
 } from './types/shortcuts';
-import { clamp, getGridStepSeconds, snapMidiToScale } from './utils/musicTheory';
+import { clamp, detectKeyAndScale, getGridStepSeconds, NOTE_NAMES, SCALE_DEFINITIONS, snapMidiToScale } from './utils/musicTheory';
 
 const PREFS_STORAGE_KEY = 'toneblob_studio_prefs_v1';
 
@@ -48,6 +50,9 @@ interface SavedPrefs {
   pxPerSemitone: number;
   canvasTheme: CanvasTheme;
   noteAuditionEnabled: boolean;
+  showOriginalNotes: boolean;
+  tool: ToolMode;
+  showTrackList: boolean;
 }
 
 function loadPrefs(): Partial<SavedPrefs> {
@@ -88,7 +93,7 @@ export default function App() {
   const [historyIdx, setHistoryIdx] = useState<number>(-1);
 
   // Editor Controls
-  const [tool, setTool] = useState<ToolMode>('pitch');
+  const [tool, setTool] = useState<ToolMode>(initialPrefs.tool ?? 'pitch');
   const [algorithm, setAlgorithm] = useState<AlgorithmMode>('melodic');
   const [canvasTheme, setCanvasTheme] = useState<CanvasTheme>(initialPrefs.canvasTheme ?? 'classic');
   const [contextPalette, setContextPalette] = useState<{ x: number; y: number } | null>(null);
@@ -102,7 +107,12 @@ export default function App() {
   const [noteAuditionEnabled, setNoteAuditionEnabled] = useState<boolean>(
     initialPrefs.noteAuditionEnabled ?? true
   );
+  const [showOriginalNotes, setShowOriginalNotes] = useState<boolean>(
+    initialPrefs.showOriginalNotes ?? true
+  );
   const [toolShortcuts, setToolShortcuts] = useState<ToolShortcutMap>(() => loadToolShortcuts());
+  const holdAuditionTimerRef = useRef<number | null>(null);
+  const holdAuditionHandleRef = useRef<SustainedToneHandle | null>(null);
 
   const handleToolShortcutsChange = useCallback((next: ToolShortcutMap) => {
     setToolShortcuts(next);
@@ -118,7 +128,7 @@ export default function App() {
   const [isAnalyzing, setIsAnalyzing] = useState<boolean>(false);
   const [isExporting, setIsExporting] = useState<boolean>(false);
   const [isDraggingFile, setIsDraggingFile] = useState<boolean>(false);
-  const [showTrackList, setShowTrackList] = useState<boolean>(true);
+  const [showTrackList, setShowTrackList] = useState<boolean>(initialPrefs.showTrackList ?? true);
   const [vstModalOpen, setVstModalOpen] = useState<boolean>(false);
   const [notice, setNotice] = useState<string | null>(null);
 
@@ -155,12 +165,28 @@ export default function App() {
         pxPerSemitone,
         canvasTheme,
         noteAuditionEnabled,
+        showOriginalNotes,
+        tool,
+        showTrackList,
       };
       localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify(payload));
     } catch {
       // Ignore storage quota errors
     }
-  }, [bpm, canvasTheme, keyRoot, noteAuditionEnabled, pxPerSecond, pxPerSemitone, scaleType, snapToScale, timeGrid]);
+  }, [
+    bpm,
+    canvasTheme,
+    keyRoot,
+    noteAuditionEnabled,
+    pxPerSecond,
+    pxPerSemitone,
+    scaleType,
+    showOriginalNotes,
+    showTrackList,
+    snapToScale,
+    timeGrid,
+    tool,
+  ]);
 
   const stopPlayback = useCallback(() => {
     if (rafRef.current !== null) {
@@ -203,6 +229,15 @@ export default function App() {
         if (metaBpm) setBpm(metaBpm);
         if (metaKey !== undefined) setKeyRoot(metaKey);
         if (metaScale) setScaleType(metaScale);
+        if (metaKey === undefined && metaScale === undefined && result.notes.length > 0) {
+          const detected = detectKeyAndScale(result.notes);
+          setKeyRoot(detected.keyRoot);
+          setScaleType(detected.scaleType);
+          const scaleShort = SCALE_DEFINITIONS[detected.scaleType].label.split(' (')[0];
+          setIsAnalyzing(false);
+          showNotice(`Đã nhận diện ${result.notes.length} nốt · Tone ${NOTE_NAMES[detected.keyRoot]} ${scaleShort}`);
+          return;
+        }
         setIsAnalyzing(false);
         showNotice(`Đã nhận diện ${result.notes.length} nốt offline`);
       }, 20);
@@ -398,6 +433,56 @@ export default function App() {
     [ensureAudioContext, noteAuditionEnabled]
   );
 
+  const handleStopHoldAudition = useCallback(() => {
+    if (holdAuditionTimerRef.current !== null) {
+      window.clearTimeout(holdAuditionTimerRef.current);
+      holdAuditionTimerRef.current = null;
+    }
+    if (holdAuditionHandleRef.current) {
+      holdAuditionHandleRef.current.stop();
+      holdAuditionHandleRef.current = null;
+    }
+  }, []);
+
+  const handleStartHoldAudition = useCallback(
+    (midi: number) => {
+      handleStopHoldAudition();
+      if (!noteAuditionEnabled) return;
+      holdAuditionTimerRef.current = window.setTimeout(() => {
+        holdAuditionTimerRef.current = null;
+        const ctx = ensureAudioContext();
+        holdAuditionHandleRef.current = startSustainedReferenceTone(ctx, midi, 0.15);
+      }, 115);
+    },
+    [ensureAudioContext, handleStopHoldAudition, noteAuditionEnabled]
+  );
+
+  const handleUpdateHoldAudition = useCallback((midi: number) => {
+    if (holdAuditionHandleRef.current) {
+      holdAuditionHandleRef.current.setMidi(midi);
+    }
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (holdAuditionTimerRef.current !== null) {
+        window.clearTimeout(holdAuditionTimerRef.current);
+      }
+      if (holdAuditionHandleRef.current) {
+        holdAuditionHandleRef.current.stop();
+      }
+    };
+  }, []);
+
+  const handleAutoDetectKey = useCallback(() => {
+    if (notes.length === 0) return;
+    const detected = detectKeyAndScale(notes);
+    setKeyRoot(detected.keyRoot);
+    setScaleType(detected.scaleType);
+    const scaleShort = SCALE_DEFINITIONS[detected.scaleType].label.split(' (')[0];
+    showNotice(`Tự nhận diện Tone: ${NOTE_NAMES[detected.keyRoot]} ${scaleShort}`);
+  }, [notes, showNotice]);
+
   // Import local audio file offline
   const handleImportFile = useCallback(
     async (file: File) => {
@@ -483,6 +568,71 @@ export default function App() {
       const next = [...notes.slice(0, idx), left, right, ...notes.slice(idx + 1)];
       handleNotesChange(next, true, 'Cắt đôi nốt');
       setSelectedIds(new Set([left.id, right.id]));
+    },
+    [handleNotesChange, notes, showNotice]
+  );
+
+  // Merge two adjacent notes back together (used by Split tool on existing seam)
+  const handleMergeNotes = useCallback(
+    (leftId: string, rightId: string) => {
+      const left = notes.find((n) => n.id === leftId);
+      const right = notes.find((n) => n.id === rightId);
+      if (!left || !right) return;
+      const mergedStart = Math.min(left.start, right.start);
+      const mergedEnd = Math.max(left.end, right.end);
+      const mergedOrigStart = Math.min(left.origStart, right.origStart);
+      const mergedOrigEnd = Math.max(left.origEnd, right.origEnd);
+      const durL = Math.max(0.01, left.end - left.start);
+      const durR = Math.max(0.01, right.end - right.start);
+      const totalDur = durL + durR;
+      const weightedMidi = (left.targetMidi * durL + right.targetMidi * durR) / totalDur;
+      const weightedOrigMidi = (left.origMidi * durL + right.origMidi * durR) / totalDur;
+
+      const peaks = [...left.waveformPeaks, ...right.waveformPeaks];
+      const maxPeaks = 64;
+      const resampledPeaks =
+        peaks.length <= maxPeaks
+          ? peaks
+          : Array.from({ length: maxPeaks }, (_, i) => {
+              const p = Math.min(peaks.length - 1, Math.floor((i * peaks.length) / maxPeaks));
+              return peaks[p];
+            });
+
+      const mergedContour = [
+        ...left.contour.map((p) => ({
+          ...p,
+          t: (p.t * durL) / totalDur,
+          origDelta: p.origDelta + (left.origMidi - weightedOrigMidi),
+        })),
+        ...right.contour.map((p) => ({
+          ...p,
+          t: (durL + p.t * durR) / totalDur,
+          origDelta: p.origDelta + (right.origMidi - weightedOrigMidi),
+        })),
+      ];
+
+      const merged: PitchNote = {
+        ...left,
+        start: mergedStart,
+        end: mergedEnd,
+        origStart: mergedOrigStart,
+        origEnd: mergedOrigEnd,
+        targetMidi: weightedMidi,
+        origMidi: weightedOrigMidi,
+        waveformPeaks: resampledPeaks,
+        contour: mergedContour,
+        isSibilant: left.isSibilant && right.isSibilant,
+        customCurve: undefined,
+      };
+
+      const next = notes
+        .filter((n) => n.id !== leftId && n.id !== rightId)
+        .concat(merged)
+        .sort((a, b) => a.start - b.start);
+
+      handleNotesChange(next, true, 'Gộp 2 nốt');
+      setSelectedIds(new Set([merged.id]));
+      showNotice('Đã gộp 2 nốt liền kề');
     },
     [handleNotesChange, notes, showNotice]
   );
@@ -802,6 +952,7 @@ export default function App() {
         scaleType={scaleType}
         snapToScale={snapToScale}
         noteAuditionEnabled={noteAuditionEnabled}
+        showOriginalNotes={showOriginalNotes}
         bpm={bpm}
         timeGrid={timeGrid}
         selectedNotes={selectedNotes}
@@ -815,9 +966,11 @@ export default function App() {
         onToggleBypass={handleToggleBypass}
         onToggleRecord={handleToggleRecord}
         onToggleNoteAudition={() => setNoteAuditionEnabled((v) => !v)}
+        onToggleOriginalNotes={() => setShowOriginalNotes((v) => !v)}
         onImportAudio={triggerImportAudio}
         onKeyChange={setKeyRoot}
         onScaleChange={setScaleType}
+        onAutoDetectKey={handleAutoDetectKey}
         onSnapToggle={() => setSnapToScale((s) => !s)}
         onBpmChange={setBpm}
         onGridChange={setTimeGrid}
@@ -945,12 +1098,17 @@ export default function App() {
           playheadTime={playheadTime}
           isPlaying={isPlaying}
           isBypassed={isBypassed}
+          showOriginalNotes={showOriginalNotes}
           loopRange={isLooping ? [0, duration] : null}
           onSelectNotes={setSelectedIds}
           onNotesChange={handleNotesChange}
           onSplitNote={handleSplitNote}
+          onMergeNotes={handleMergeNotes}
           onSeek={handleSeek}
           onAuditionMidi={handleAuditionMidi}
+          onStartHoldAudition={handleStartHoldAudition}
+          onUpdateHoldAudition={handleUpdateHoldAudition}
+          onStopHoldAudition={handleStopHoldAudition}
           onZoomChange={(ps, psm) => {
             setPxPerSecond(ps);
             setPxPerSemitone(psm);

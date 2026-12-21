@@ -95,6 +95,7 @@ public:
 
     static float snapToScale(float midi, int keyRoot, ScaleType scale);
     static bool isMidiInScale(int midi, int keyRoot, ScaleType scale) noexcept;
+    static void detectKeyAndScale(const std::vector<NoteBlob>& blobs, int& outKeyRoot, ScaleType& outScale) noexcept;
     static float freqToMidi(float hz) noexcept;
     static float midiToFreq(float midi) noexcept;
 

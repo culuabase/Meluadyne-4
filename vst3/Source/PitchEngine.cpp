@@ -1021,4 +1021,63 @@ void OfflinePitchEngine::process(float* buffer, int numSamples, const PitchParam
     }
 }
 
+void OfflinePitchEngine::detectKeyAndScale(const std::vector<NoteBlob>& blobs, int& outKeyRoot, ScaleType& outScale) noexcept {
+    outKeyRoot = 0;
+    outScale = ScaleType::Major;
+
+    float weights[12] = {};
+    float totalWeight = 0.0f;
+    for (const auto& b : blobs) {
+        if (b.isSibilant) continue;
+        const float dur = std::max(0.01f, static_cast<float>(std::max<int64_t>(0, b.endSample - b.startSample)) / 44100.0f);
+        const int rounded = static_cast<int>(std::round(b.origMidi));
+        const int pc = ((rounded % 12) + 12) % 12;
+        weights[pc] += dur;
+        totalWeight += dur;
+    }
+    if (totalWeight <= 0.001f) return;
+
+    static constexpr float kMajor[12]   = { 6.35f, 2.23f, 3.48f, 2.33f, 4.38f, 4.09f, 2.52f, 5.19f, 2.39f, 3.66f, 2.29f, 2.88f };
+    static constexpr float kMinor[12]   = { 6.33f, 2.68f, 3.52f, 5.38f, 2.60f, 3.53f, 2.54f, 4.75f, 3.98f, 2.69f, 3.34f, 3.17f };
+    static constexpr float kHarmMin[12] = { 6.33f, 2.60f, 3.50f, 5.35f, 2.40f, 3.55f, 2.40f, 4.90f, 4.00f, 2.30f, 2.20f, 3.95f };
+    static constexpr float kDorian[12]  = { 6.10f, 2.40f, 3.60f, 5.10f, 2.40f, 3.70f, 2.50f, 4.80f, 2.60f, 4.20f, 3.40f, 2.50f };
+
+    struct Candidate { ScaleType scale; const float* profile; };
+    const Candidate candidates[4] = {
+        { ScaleType::Major, kMajor },
+        { ScaleType::Minor, kMinor },
+        { ScaleType::HarmonicMinor, kHarmMin },
+        { ScaleType::Dorian, kDorian }
+    };
+
+    float wMean = 0.0f;
+    for (int i = 0; i < 12; ++i) wMean += weights[i];
+    wMean /= 12.0f;
+
+    float bestScore = -1e9f;
+    for (const auto& cand : candidates) {
+        float pMean = 0.0f;
+        for (int i = 0; i < 12; ++i) pMean += cand.profile[i];
+        pMean /= 12.0f;
+
+        for (int root = 0; root < 12; ++root) {
+            float num = 0.0f, dW = 0.0f, dP = 0.0f;
+            for (int pc = 0; pc < 12; ++pc) {
+                const float dw = weights[pc] - wMean;
+                const float dp = cand.profile[(pc - root + 12) % 12] - pMean;
+                num += dw * dp;
+                dW += dw * dw;
+                dP += dp * dp;
+            }
+            const float denom = std::sqrt(dW * dP);
+            const float score = denom > 1e-6f ? (num / denom) : 0.0f;
+            if (score > bestScore) {
+                bestScore = score;
+                outKeyRoot = root;
+                outScale = cand.scale;
+            }
+        }
+    }
+}
+
 } // namespace toneblob

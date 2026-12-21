@@ -112,6 +112,16 @@ private:
     void loadShortcuts();
     void saveShortcuts() const;
     void resetShortcuts();
+    void loadSettings();
+    void saveSettings() const;
+    void autoDetectKeyAndScale();
+    int findAdjacentSeamAt(juce::Point<float> pt, const std::vector<toneblob::NoteBlob>& notes,
+                           const juce::Rectangle<float>& plot, double sr,
+                           float& outSeamX, float& outSeamYMid) const noexcept;
+    void mergeAdjacentNotes(int leftIdx);
+    juce::Rectangle<float> getRailAutoKeyRect() const noexcept;
+    juce::Rectangle<float> getRailAuditionRect() const noexcept;
+    juce::Rectangle<float> getRailOriginalNotesRect() const noexcept;
     void closeAllFloatingPanels() noexcept;
     juce::Rectangle<float> getShortcutsToggleRect() const noexcept;
     juce::Rectangle<float> getPitchPanelBounds() const noexcept;
@@ -208,7 +218,14 @@ private:
     bool isBypassed = false;
     bool snapToScale = true;
     bool noteAuditionEnabled = true;
+    bool showOriginalNotes = true;
     bool isCompactWidth = false;
+
+    // Hold-to-audition state (~125ms press delay, stops immediately on release)
+    bool holdAuditionPending = false;
+    bool holdAuditionPlaying = false;
+    int holdAuditionNoteIdx = -1;
+    int holdAuditionTicks = 0;
 
     std::set<int> selectedNoteIndices;
     int primarySelectedIndex = -1;
@@ -220,6 +237,9 @@ private:
     int hoveredPaletteIndex = -1;
     float hoverSplitX = -1.0f;
     int hoverSplitNote = -1;
+    int hoverMergeLeftIdx = -1;
+    float hoverMergeX = -1.0f;
+    float hoverMergeYMid = 0.0f;
 
     // Vovious-style Draw tool draft editing (hollow circle nodes + floating [✕ | ✓] bar)
     int draftCurveNoteIndex = -1;

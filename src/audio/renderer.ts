@@ -1105,3 +1105,74 @@ export function playReferenceTone(
   osc.stop(now + durationSec + 0.02);
   sub.stop(now + durationSec + 0.02);
 }
+
+export interface SustainedToneHandle {
+  setMidi: (midi: number) => void;
+  stop: () => void;
+}
+
+/**
+ * Starts a warm sustained reference tone that plays while the user holds a note
+ * and cuts cleanly on release.
+ */
+export function startSustainedReferenceTone(
+  ctx: AudioContext,
+  midi: number,
+  volume = 0.14
+): SustainedToneHandle {
+  const now = ctx.currentTime;
+  const freq = 440 * Math.pow(2, (midi - 69) / 12);
+  const osc = ctx.createOscillator();
+  const sub = ctx.createOscillator();
+  const subGain = ctx.createGain();
+  const filter = ctx.createBiquadFilter();
+  const gain = ctx.createGain();
+
+  osc.type = 'triangle';
+  osc.frequency.setValueAtTime(freq, now);
+  sub.type = 'sine';
+  sub.frequency.setValueAtTime(freq * 2, now);
+  subGain.gain.value = 0.22;
+
+  filter.type = 'lowpass';
+  filter.frequency.setValueAtTime(Math.min(2800, freq * 5), now);
+
+  gain.gain.setValueAtTime(0.0001, now);
+  gain.gain.linearRampToValueAtTime(volume, now + 0.02);
+
+  osc.connect(filter);
+  sub.connect(subGain);
+  subGain.connect(filter);
+  filter.connect(gain);
+  gain.connect(ctx.destination);
+
+  osc.start(now);
+  sub.start(now);
+
+  let stopped = false;
+  return {
+    setMidi: (nextMidi: number) => {
+      if (stopped) return;
+      const t = ctx.currentTime;
+      const f = 440 * Math.pow(2, (nextMidi - 69) / 12);
+      osc.frequency.setTargetAtTime(f, t, 0.015);
+      sub.frequency.setTargetAtTime(f * 2, t, 0.015);
+      filter.frequency.setTargetAtTime(Math.min(2800, f * 5), t, 0.02);
+    },
+    stop: () => {
+      if (stopped) return;
+      stopped = true;
+      const t = ctx.currentTime;
+      try {
+        gain.gain.cancelScheduledValues(t);
+        gain.gain.setValueAtTime(Math.max(0.0001, gain.gain.value), t);
+        gain.gain.linearRampToValueAtTime(0.0001, t + 0.025);
+        osc.stop(t + 0.03);
+        sub.stop(t + 0.03);
+      } catch {
+        // Already stopped
+      }
+    },
+  };
+}
+
