@@ -119,7 +119,7 @@ float OfflinePitchEngine::evaluateDisplayedMidi(const NoteBlob& b, float tNorm, 
         const size_t i1 = std::min(b.contour.size() - 1, i0 + 1);
         const float frac = pos - static_cast<float>(i0);
         origDelta = b.contour[i0] * (1.0f - frac) + b.contour[i1] * frac;
-        const int hw = std::max(2, static_cast<int>(b.contour.size() * 0.22f));
+        const int hw = std::clamp(static_cast<int>(b.contour.size() * 0.22f), 2, 36);
         const int lo = std::max(0, static_cast<int>(i0) - hw);
         const int hi = std::min(static_cast<int>(b.contour.size()) - 1, static_cast<int>(i0) + hw);
         float sum = 0.0f;
@@ -128,7 +128,8 @@ float OfflinePitchEngine::evaluateDisplayedMidi(const NoteBlob& b, float tNorm, 
     }
 
     float pitchOffset = slowDrift * (b.driftPct / 100.0f) + (origDelta - slowDrift) * (b.modulationPct / 100.0f);
-    pitchOffset = std::clamp(pitchOffset, -0.95f, 0.95f);
+    // Allow genuine vocal scoops, overshoots & wide vibrato swings to escape the note blob like Melodyne!
+    pitchOffset = std::clamp(pitchOffset, -6.0f, 6.0f);
 
     bool curveHit = false;
     const float customOff = evaluateCustomCurve(b.customCurve, ct, curveHit);
@@ -398,8 +399,8 @@ std::vector<NoteBlob> OfflinePitchEngine::analyzeOfflineClip(const float* sample
         clean[static_cast<size_t>(i)] = y;
     }
 
-    const int hop = std::max(128, static_cast<int>(sampleRate * 0.010));
-    const int win = std::min(1536, std::max(1024, static_cast<int>(sampleRate * 0.032)));
+    const int hop = std::max(64, static_cast<int>(sampleRate * 0.005)); // 5ms hop for crisp Melodyne micro-detail
+    const int win = std::min(1536, std::max(1024, static_cast<int>(sampleRate * 0.028)));
 
     struct Frame {
         int64_t pos = 0;
@@ -449,7 +450,7 @@ std::vector<NoteBlob> OfflinePitchEngine::analyzeOfflineClip(const float* sample
         }
     }
 
-    // Pass 1: Explicit octave-fold correction over 9-frame window (eliminates +-12st glitches)
+    // Pass 1: Explicit octave-fold & extreme glitch correction (never erase real vocal scoops/overshoots!)
     std::vector<float> smoothMidi(frames.size(), 0.0f);
     std::vector<float> nb;
     nb.reserve(9);
@@ -460,15 +461,16 @@ std::vector<NoteBlob> OfflinePitchEngine::analyzeOfflineClip(const float* sample
         const int lo = std::max(0, static_cast<int>(i) - 4);
         const int hi = std::min(static_cast<int>(frames.size()) - 1, static_cast<int>(i) + 4);
         for (int k = lo; k <= hi; ++k) {
+            if (k == static_cast<int>(i)) continue;
             const float vm = frames[static_cast<size_t>(k)].midi;
             if (vm > 0.0f) nb.push_back(vm);
         }
-        if (nb.size() >= 4) {
+        if (nb.size() >= 3) {
             const float med = calcMedianInPlace(nb);
             const float diff = frames[i].midi - med;
-            if (diff > 9.0f && std::abs(diff - 12.0f) < 2.2f) smoothMidi[i] = frames[i].midi - 12.0f;
-            else if (diff < -9.0f && std::abs(diff + 12.0f) < 2.2f) smoothMidi[i] = frames[i].midi + 12.0f;
-            else if (std::abs(diff) > 2.2f) smoothMidi[i] = med;
+            if (diff > 8.5f && std::abs(diff - 12.0f) < 2.6f) smoothMidi[i] = frames[i].midi - 12.0f;
+            else if (diff < -8.5f && std::abs(diff + 12.0f) < 2.6f) smoothMidi[i] = frames[i].midi + 12.0f;
+            else if (std::abs(diff) > 6.5f) smoothMidi[i] = med;
         }
     }
     for (size_t i = 0; i < frames.size(); ++i) frames[i].midi = smoothMidi[i];
@@ -477,7 +479,7 @@ std::vector<NoteBlob> OfflinePitchEngine::analyzeOfflineClip(const float* sample
     int gapCount = 0;
 
     auto commit = [&]() {
-        if (current.size() >= 4) {
+        if (current.size() >= 8) {
             const size_t tStart = std::min(current.size() - 1, static_cast<size_t>(current.size() * 0.14f));
             const size_t tEnd = std::max(tStart + 1, static_cast<size_t>(current.size() * 0.88f));
             std::vector<float> stableMidis;
@@ -499,43 +501,37 @@ std::vector<NoteBlob> OfflinePitchEngine::analyzeOfflineClip(const float* sample
             b.targetMidi = b.origMidi;
             b.isSibilant = (zcrSum / static_cast<float>(current.size())) > 0.18f;
 
-            const size_t numPts = std::clamp<size_t>(current.size(), 12, 48);
+            // High-resolution unclipped pitch contour (up to 240 pts/note, ±6st so scoops/overshoots escape blob like Melodyne!)
+            const size_t numPts = std::clamp<size_t>(current.size(), 16, 240);
             std::vector<float> rawContour(numPts, 0.0f);
-            b.envPeaks.reserve(numPts);
             for (size_t i = 0; i < numPts; ++i) {
                 const size_t idx = (i * (current.size() - 1)) / std::max<size_t>(1, numPts - 1);
-                rawContour[i] = std::clamp(current[idx].midi - b.origMidi, -0.85f, 0.85f);
-                b.envPeaks.push_back(std::clamp(current[idx].rms / maxSegRms, 0.22f, 1.0f));
+                rawContour[i] = std::clamp(current[idx].midi - b.origMidi, -6.0f, 6.0f);
             }
 
-            // Three-pass 3-tap smoothing so curve sits organically INSIDE blob without spikes
+            // Light single-pass 3-tap denoising (0.12 / 0.76 / 0.12) keeps ALL micro-vibrato & sharp peaks crisp!
             b.contour.resize(numPts, 0.0f);
-            for (int pass = 0; pass < 3; ++pass) {
-                const std::vector<float>& srcVec = (pass == 0) ? rawContour : b.contour;
-                std::vector<float> tmp(numPts, 0.0f);
-                for (size_t i = 0; i < numPts; ++i) {
-                    const float p0 = srcVec[i > 0 ? i - 1 : i];
-                    const float p1 = srcVec[i];
-                    const float p2 = srcVec[i + 1 < numPts ? i + 1 : i];
-                    tmp[i] = 0.24f * p0 + 0.52f * p1 + 0.24f * p2;
-                }
-                b.contour = std::move(tmp);
-            }
-
-            // Ensure contour median sits strictly at 0 relative to origMidi
-            std::vector<float> cCopy = b.contour;
-            const float cMed = calcMedianInPlace(cCopy);
-            for (float& v : b.contour) v = std::clamp(v - cMed, -0.85f, 0.85f);
-
-            // Smooth amplitude envelope as well for clean Melodyne teardrop shape
-            std::vector<float> smoothEnv(numPts, 0.5f);
             for (size_t i = 0; i < numPts; ++i) {
-                const float e0 = b.envPeaks[i > 0 ? i - 1 : i];
-                const float e1 = b.envPeaks[i];
-                const float e2 = b.envPeaks[i + 1 < numPts ? i + 1 : i];
-                smoothEnv[i] = 0.22f * e0 + 0.56f * e1 + 0.22f * e2;
+                const float p0 = rawContour[i > 0 ? i - 1 : i];
+                const float p1 = rawContour[i];
+                const float p2 = rawContour[i + 1 < numPts ? i + 1 : i];
+                b.contour[i] = std::clamp(0.12f * p0 + 0.76f * p1 + 0.12f * p2, -6.0f, 6.0f);
             }
-            b.envPeaks = std::move(smoothEnv);
+
+            // Independent smooth amplitude envelope for clean organic Melodyne blob shape
+            const size_t envPts = std::clamp<size_t>(current.size(), 16, 72);
+            std::vector<float> rawEnv(envPts, 0.5f);
+            for (size_t i = 0; i < envPts; ++i) {
+                const size_t idx = (i * (current.size() - 1)) / std::max<size_t>(1, envPts - 1);
+                rawEnv[i] = std::clamp(current[idx].rms / maxSegRms, 0.22f, 1.0f);
+            }
+            b.envPeaks.resize(envPts, 0.5f);
+            for (size_t i = 0; i < envPts; ++i) {
+                const float e0 = rawEnv[i > 0 ? i - 1 : i];
+                const float e1 = rawEnv[i];
+                const float e2 = rawEnv[i + 1 < envPts ? i + 1 : i];
+                b.envPeaks[i] = 0.22f * e0 + 0.56f * e1 + 0.22f * e2;
+            }
 
             blobs.push_back(std::move(b));
         }
@@ -554,12 +550,17 @@ std::vector<NoteBlob> OfflinePitchEngine::analyzeOfflineClip(const float* sample
                 jumpConfirm = 0;
             } else {
                 tail.clear();
-                const size_t tailCount = std::min<size_t>(9, current.size());
+                const size_t tailCount = std::min<size_t>(14, current.size());
                 for (size_t k = current.size() - tailCount; k < current.size(); ++k) tail.push_back(current[k].midi);
                 const float recentMed = calcMedianInPlace(tail);
-                if (std::abs(f.midi - recentMed) > 0.85f && current.size() >= 6) {
-                    if (++jumpConfirm >= 2) {
+                if (std::abs(f.midi - recentMed) > 0.92f && current.size() >= 12) {
+                    if (++jumpConfirm >= 4) {
+                        // Preserve transition frames with the new note so pitch overshoot curves stay connected
+                        const size_t carryCount = std::min<size_t>(3, current.size());
+                        std::vector<Frame> carry(current.end() - static_cast<std::ptrdiff_t>(carryCount), current.end());
+                        current.resize(current.size() - carryCount);
                         commit();
+                        current = std::move(carry);
                         current.push_back(f);
                         jumpConfirm = 0;
                     } else {
@@ -572,7 +573,7 @@ std::vector<NoteBlob> OfflinePitchEngine::analyzeOfflineClip(const float* sample
                 }
             }
         } else if (!current.empty()) {
-            if (++gapCount > 10) { jumpConfirm = 0; commit(); }
+            if (++gapCount > 18) { jumpConfirm = 0; commit(); }
         }
     }
     commit();
@@ -596,7 +597,7 @@ std::vector<NoteBlob> OfflinePitchEngine::analyzeOfflineClip(const float* sample
     };
     std::vector<Frame> unvoiced;
     auto commitUnvoiced = [&]() {
-        if (unvoiced.size() >= 4) {
+        if (unvoiced.size() >= 8) {
             float maxSegRms = 0.001f;
             for (const auto& uf : unvoiced) maxSegRms = std::max(maxSegRms, uf.rms);
             NoteBlob b;

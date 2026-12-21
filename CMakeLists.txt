@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(MeLuadyne VERSION 1.1.7)
+project(MeLuadyne VERSION 1.2.0)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -26,6 +26,9 @@ endif()
 if(DEFINED ARA_SDK_DIR AND EXISTS "${ARA_SDK_DIR}/ARA_Library")
     juce_set_ara_sdk_path("${ARA_SDK_DIR}")
 else()
+    if(POLICY CMP0169)
+        cmake_policy(SET CMP0169 OLD)
+    endif()
     include(FetchContent)
     FetchContent_Declare(
         ARA_SDK
@@ -49,11 +52,11 @@ juce_add_plugin(MeLuadyne
     EDITOR_WANTS_KEYBOARD_FOCUS TRUE
     COPY_PLUGIN_AFTER_BUILD FALSE
     PLUGIN_MANUFACTURER_CODE LocA
-    PLUGIN_CODE ML18
+    PLUGIN_CODE ML21
     FORMATS VST3
     VST3_CATEGORIES Fx PitchShift Vocal
     PRODUCT_NAME "${MELUADYNE_PRODUCT_NAME}"
-    BUNDLE_ID "com.localaudio.meluadyne.v117"
+    BUNDLE_ID "com.localaudio.meluadyne.v120"
     IS_ARA_EFFECT TRUE
     ARA_ANALYSIS_TYPES kARAContentTypeNotes kARAContentTypeTempoEntries kARAContentTypeBarSignatures kARAContentTypeKeySignatures
     ARA_TRANSFORMATION_FLAGS kARAPlaybackTransformationTimestretch kARAPlaybackTransformationTimestretchReflectingTempo

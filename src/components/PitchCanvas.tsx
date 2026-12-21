@@ -624,6 +624,17 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
         !isBypassed &&
         !isMidiInScale(Math.round(note.targetMidi), keyRoot, scaleType);
 
+      // Unclipped Melodyne-style ghost original blob outline when dragged vertically off origMidi
+      if (!isBypassed && !note.isSibilant && Math.abs(note.targetMidi - note.origMidi) > 0.08) {
+        const origCy = midiToScreenY(note.origMidi);
+        ctx.save();
+        traceOrganicBlobPath(ctx, x, bw, origCy, maxHalfH, note.waveformPeaks, gainScale, flatL, flatR);
+        ctx.strokeStyle = isClassic ? 'rgba(72, 10, 14, 0.72)' : 'rgba(255, 210, 180, 0.36)';
+        ctx.lineWidth = 1.1;
+        ctx.stroke();
+        ctx.restore();
+      }
+
       ctx.save();
       traceOrganicBlobPath(ctx, x, bw, cy, maxHalfH, note.waveformPeaks, gainScale, flatL, flatR);
 
@@ -708,23 +719,7 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
         ctx.fillRect(x, cy - maxHalfH, bw, maxHalfH * 2);
       }
 
-      // Subtle original pitch curve inside selected blob (dark maroon shadow contour like reference!)
-      if (isSelected && Math.abs(note.driftPct - 100) + Math.abs(note.modulationPct - 100) > 2) {
-        const samplesOrig = Math.max(12, Math.min(48, Math.floor(bw / 3)));
-        ctx.strokeStyle = 'rgba(62, 6, 12, 0.65)';
-        ctx.lineWidth = 1.1;
-        ctx.beginPath();
-        for (let i = 0; i <= samplesOrig; i++) {
-          const tNorm = i / samplesOrig;
-          const px = x + tNorm * bw;
-          const origOffset =
-            evaluateDisplayedMidi({ ...note, targetMidi: note.targetMidi, driftPct: 100, modulationPct: 100 }, tNorm);
-          const py = midiToScreenY(origOffset);
-          if (i === 0) ctx.moveTo(px, py);
-          else ctx.lineTo(px, py);
-        }
-        ctx.stroke();
-      }
+      // (Unedited reference curve moved outside clip region below so overshoots remain visible!)
 
       // Formant shift resonance bar when modified
       if (Math.abs(note.formantShift) >= 0.08) {
@@ -863,8 +858,37 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
       }
     }
 
-    // 6. Draw Iconic Melodyne Dark-Crimson Pitch Curve WITH crisp White Halo!
+    // 6. Draw Iconic Melodyne Dark-Crimson Pitch Curve WITH crisp White Halo (UNCLIPPED so scoops/overshoots escape the blob!)
     if (sorted.length > 0) {
+      // Optional faint unclipped original pitch curve when drift/modulation is edited on selected notes
+      for (const note of sorted) {
+        if (!selectedIds.has(note.id) || isBypassed) continue;
+        if (Math.abs(note.driftPct - 100) + Math.abs(note.modulationPct - 100) <= 2) continue;
+        const x = timeToScreenX(note.start);
+        const bw = Math.max(12, (note.end - note.start) * pxPerSecond);
+        if (x + bw < KEYBOARD_WIDTH - 40 || x > w + 40) continue;
+        const refSamples = Math.max(24, Math.min(320, Math.max(note.contour.length * 2, Math.ceil(bw / 1.5))));
+        ctx.save();
+        ctx.lineJoin = 'round';
+        ctx.lineCap = 'round';
+        ctx.strokeStyle = isClassic ? 'rgba(62, 8, 12, 0.42)' : 'rgba(255, 220, 195, 0.30)';
+        ctx.lineWidth = 1.1;
+        ctx.beginPath();
+        for (let i = 0; i <= refSamples; i++) {
+          const tNorm = i / refSamples;
+          const px = x + tNorm * bw;
+          const refMidi = evaluateDisplayedMidi(
+            { ...note, targetMidi: note.targetMidi, driftPct: 100, modulationPct: 100, customCurve: undefined, vibrato: undefined },
+            tNorm
+          );
+          const py = midiToScreenY(refMidi);
+          if (i === 0) ctx.moveTo(px, py);
+          else ctx.lineTo(px, py);
+        }
+        ctx.stroke();
+        ctx.restore();
+      }
+
       const drawSingleCurvePath = () => {
         ctx.beginPath();
         let started = false;
@@ -872,17 +896,22 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
           const note = sorted[idx];
           const x = timeToScreenX(note.start);
           const bw = Math.max(12, (note.end - note.start) * pxPerSecond);
-          const samplesCount = Math.max(16, Math.min(60, Math.floor(bw / 2.6)));
+          if (x + bw < KEYBOARD_WIDTH - 40 || x > w + 40) {
+            started = false;
+            continue;
+          }
+          const contourLen = note.contour ? note.contour.length : 0;
+          const samplesCount = Math.max(24, Math.min(360, Math.max(contourLen * 2, Math.ceil(bw / 1.4))));
           const prev = idx > 0 ? sorted[idx - 1] : null;
           const next = idx < sorted.length - 1 ? sorted[idx + 1] : null;
-          const connected = prev && note.start - prev.end <= 0.14;
+          const connected = prev && note.start - prev.end <= 0.16 && Math.abs(note.targetMidi - prev.targetMidi) <= 14;
 
           for (let i = 0; i <= samplesCount; i++) {
             const tNorm = i / samplesCount;
             const px = x + tNorm * bw;
             const dispMidi = isBypassed
               ? evaluateDisplayedMidi(
-                  { ...note, targetMidi: note.origMidi, driftPct: 100, modulationPct: 100, transitionSmoothPct: 0 },
+                  { ...note, targetMidi: note.origMidi, driftPct: 100, modulationPct: 100, transitionSmoothPct: 0, customCurve: undefined, vibrato: undefined },
                   tNorm,
                   prev,
                   next
@@ -903,16 +932,16 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
       ctx.lineJoin = 'round';
       ctx.lineCap = 'round';
 
-      // Crisp pale highlight halo (makes crimson line super readable across both yellow & deep magenta!)
+      // Razor-sharp pale cream-white outer halo (matches Melodyne reference screenshot!)
       drawSingleCurvePath();
-      ctx.strokeStyle = isClassic ? 'rgba(255, 252, 240, 0.85)' : 'rgba(255, 235, 200, 0.28)';
-      ctx.lineWidth = 3.4;
+      ctx.strokeStyle = isClassic ? 'rgba(255, 255, 255, 0.90)' : 'rgba(255, 232, 200, 0.48)';
+      ctx.lineWidth = isClassic ? 3.2 : 3.3;
       ctx.stroke();
 
-      // Iconic deep Melodyne red/maroon pitch curve line
+      // Deep rust-crimson Melodyne pitch curve core
       drawSingleCurvePath();
-      ctx.strokeStyle = isBypassed ? '#2f65a3' : '#941404';
-      ctx.lineWidth = 1.65;
+      ctx.strokeStyle = isBypassed ? '#2f65a3' : isClassic ? '#8c1804' : '#d63315';
+      ctx.lineWidth = isClassic ? 1.65 : 1.75;
       ctx.stroke();
       ctx.restore();
     }

@@ -624,7 +624,7 @@ void ToneBlobAudioProcessorEditor::openMenuPopup(int menuIndex) {
         m.addItem(31, "Note Leveling Macro...");
         m.addItem(32, "Tail Vibrato Generator...");
     } else {
-        m.addItem(40, "MeLuadyne v1.1.9 (ARA2 VST3)", false);
+        m.addItem(40, "MeLuadyne v1.2.0 (ARA2 VST3)", false);
         m.addSeparator();
         m.addItem(41, "Right-click hold + drag: Tool Palette", false);
         m.addItem(42, "Double-click note: Snap to Scale", false);
@@ -1525,7 +1525,7 @@ void ToneBlobAudioProcessorEditor::paint(juce::Graphics& g) {
     g.drawText("studio", getWidth() - 90, 0, 42, static_cast<int>(kMenuBarH), juce::Justification::centredLeft);
     g.setColour(isClassic ? juce::Colour(0xff727885) : juce::Colour(0xff6b7280));
     g.setFont(juce::Font(9.5f, juce::Font::plain));
-    g.drawText("v1.1.9", getWidth() - 48, 0, 40, static_cast<int>(kMenuBarH), juce::Justification::centredRight);
+    g.drawText("v1.2.0", getWidth() - 48, 0, 40, static_cast<int>(kMenuBarH), juce::Justification::centredRight);
 
     // 2. Main Toolbar (42px)
     g.setColour(isClassic ? juce::Colour(0xffd0d2d7) : juce::Colour(0xff1a1c21));
@@ -2073,6 +2073,15 @@ void ToneBlobAudioProcessorEditor::paint(juce::Graphics& g) {
             const bool isOut = !isChromatic && !b.isSibilant && !isBypassed
                 && !toneblob::OfflinePitchEngine::isMidiInScale(static_cast<int>(std::round(b.targetMidi)), params.keyRoot, params.scale);
 
+            // Unclipped Melodyne-style ghost original blob outline when dragged vertically off origMidi
+            if (!isBypassed && !b.isSibilant && std::abs(b.targetMidi - b.origMidi) > 0.08f) {
+                const float origCy = midiToScreenY(b.origMidi, plot);
+                juce::Path ghostBlob;
+                drawOrganicBlobPath(ghostBlob, x1, bw, origCy, maxHalfH, b.envPeaks, gainScale, flatL[i], flatR[i]);
+                g.setColour(isClassic ? juce::Colour(0xb8480a0e) : juce::Colour(0x5cffd2b4));
+                g.strokePath(ghostBlob, juce::PathStrokeType(1.1f));
+            }
+
             juce::Path blob;
             drawOrganicBlobPath(blob, x1, bw, cy, maxHalfH, b.envPeaks, gainScale, flatL[i], flatR[i]);
 
@@ -2227,8 +2236,35 @@ void ToneBlobAudioProcessorEditor::paint(juce::Graphics& g) {
             }
         }
 
-        // 6C. ONE Continuous Dark-Crimson Pitch Curve WITH Crisp Pale Halo (exact PitchCanvas.tsx look!)
+        // 6C. ONE Continuous Dark-Crimson Pitch Curve WITH Crisp White Halo (UNCLIPPED so scoops/overshoots escape the blob!)
         {
+            // Optional faint unclipped original pitch curve when drift/modulation is edited on selected notes
+            for (size_t i = 0; i < notes.size(); ++i) {
+                if (isBypassed || selectedNoteIndices.count(static_cast<int>(i)) == 0) continue;
+                const auto& b = notes[i];
+                if (std::abs(b.driftPct - 100.0f) + std::abs(b.modulationPct - 100.0f) <= 2.0f) continue;
+                const float x1 = timeToScreenX(static_cast<double>(b.startSample) / sr, plot);
+                const float x2 = timeToScreenX(static_cast<double>(b.endSample) / sr, plot);
+                const float bw = std::max(10.0f, x2 - x1);
+                if (x1 + bw < plot.getX() - 40.0f || x1 > plot.getRight() + 40.0f) continue;
+                const int refSteps = std::clamp(std::max(static_cast<int>(b.contour.size() * 2), static_cast<int>(bw / 1.5f)), 24, 320);
+                juce::Path refPath;
+                auto origCopy = b;
+                origCopy.driftPct = 100.0f;
+                origCopy.modulationPct = 100.0f;
+                origCopy.vibEnabled = false;
+                origCopy.customCurve.clear();
+                for (int s = 0; s <= refSteps; ++s) {
+                    const float t = static_cast<float>(s) / static_cast<float>(refSteps);
+                    const float px = x1 + t * bw;
+                    const float py = midiToScreenY(toneblob::OfflinePitchEngine::evaluateDisplayedMidi(origCopy, t, sr, nullptr, nullptr), plot);
+                    if (s == 0) refPath.startNewSubPath(px, py);
+                    else refPath.lineTo(px, py);
+                }
+                g.setColour(isClassic ? juce::Colour(0x6b3e080c) : juce::Colour(0x4cffdcc3));
+                g.strokePath(refPath, juce::PathStrokeType(1.1f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+            }
+
             juce::Path pitchCurve;
             bool started = false;
             for (size_t i = 0; i < notes.size(); ++i) {
@@ -2241,9 +2277,9 @@ void ToneBlobAudioProcessorEditor::paint(juce::Graphics& g) {
                 const auto* prev = i > 0 ? &notes[i - 1] : nullptr;
                 const auto* next = i + 1 < notes.size() ? &notes[i + 1] : nullptr;
                 const double prevGap = prev ? static_cast<double>(b.startSample - prev->endSample) / sr : 99.0;
-                const bool connected = prev != nullptr && prevGap >= -0.01 && prevGap <= 0.16
-                    && std::abs(b.targetMidi - prev->targetMidi) <= 13.0f;
-                const int steps = std::clamp(static_cast<int>(bw / 2.8f), 12, 52);
+                const bool connected = prev != nullptr && prevGap >= -0.02 && prevGap <= 0.16
+                    && std::abs(b.targetMidi - prev->targetMidi) <= 14.0f;
+                const int steps = std::clamp(std::max(static_cast<int>(b.contour.size() * 2), static_cast<int>(bw / 1.4f)), 24, 360);
 
                 for (int s = 0; s <= steps; ++s) {
                     const float t = static_cast<float>(s) / static_cast<float>(steps);
@@ -2271,10 +2307,10 @@ void ToneBlobAudioProcessorEditor::paint(juce::Graphics& g) {
                 }
             }
             if (!pitchCurve.isEmpty()) {
-                g.setColour(isClassic ? juce::Colour(0xd9fffcf0) : juce::Colour(0x47ffebc8));
-                g.strokePath(pitchCurve, juce::PathStrokeType(3.3f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
-                g.setColour(isBypassed ? juce::Colour(0xff2f65a3) : juce::Colour(0xff941404));
-                g.strokePath(pitchCurve, juce::PathStrokeType(1.6f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+                g.setColour(isClassic ? juce::Colour(0xe6ffffff) : juce::Colour(0x7affe8c8));
+                g.strokePath(pitchCurve, juce::PathStrokeType(isClassic ? 3.2f : 3.3f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+                g.setColour(isBypassed ? juce::Colour(0xff2f65a3) : (isClassic ? juce::Colour(0xff8c1804) : juce::Colour(0xffd63315)));
+                g.strokePath(pitchCurve, juce::PathStrokeType(isClassic ? 1.65f : 1.75f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
             }
         }
 

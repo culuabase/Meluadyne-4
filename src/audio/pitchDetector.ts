@@ -217,8 +217,8 @@ export function analyzeAudioBuffer(buffer: AudioBuffer): AudioAnalysisResult {
   const sampleRate = buffer.sampleRate;
   const duration = buffer.duration;
 
-  const hopSize = Math.round(sampleRate * 0.01); // 10ms hop
-  const windowSize = Math.min(2048, Math.pow(2, Math.ceil(Math.log2(sampleRate * 0.032))));
+  const hopSize = Math.round(sampleRate * 0.005); // 5ms hop for crisp Melodyne micro-detail
+  const windowSize = Math.min(2048, Math.pow(2, Math.ceil(Math.log2(sampleRate * 0.028))));
 
   const frames: FramePitch[] = [];
   let maxRms = 0;
@@ -262,17 +262,26 @@ export function analyzeAudioBuffer(buffer: AudioBuffer): AudioAnalysisResult {
     }
   }
 
-  // Median-smooth isolated octave glitches over 5-frame window
+  // Median-smooth ONLY true octave flips & extreme single-frame glitches (never erase real scoops/overshoots!)
   const smoothedMidi = frames.map((f) => f.midi);
   for (let i = 2; i < frames.length - 2; i++) {
     if (frames[i].midi === 0) continue;
     const neighbors: number[] = [];
-    for (let k = -2; k <= 2; k++) {
-      if (frames[i + k].midi > 0) neighbors.push(frames[i + k].midi);
+    for (let k = -3; k <= 3; k++) {
+      if (k === 0) continue;
+      const idx = i + k;
+      if (idx >= 0 && idx < frames.length && frames[idx].midi > 0) {
+        neighbors.push(frames[idx].midi);
+      }
     }
     if (neighbors.length >= 3) {
       const med = median(neighbors);
-      if (Math.abs(frames[i].midi - med) > 4.5) {
+      const diff = frames[i].midi - med;
+      if (diff > 8.5 && Math.abs(diff - 12) < 2.6) {
+        smoothedMidi[i] = frames[i].midi - 12;
+      } else if (diff < -8.5 && Math.abs(diff + 12) < 2.6) {
+        smoothedMidi[i] = frames[i].midi + 12;
+      } else if (Math.abs(diff) > 6.5) {
         smoothedMidi[i] = med;
       }
     }
@@ -286,13 +295,15 @@ export function analyzeAudioBuffer(buffer: AudioBuffer): AudioAnalysisResult {
   const rawSegments: FramePitch[][] = [];
   let current: FramePitch[] = [];
   let gapFrames = 0;
+  let jumpConfirm = 0;
 
   const commitSegment = () => {
-    if (current.length >= 4) {
+    if (current.length >= 8) {
       rawSegments.push(current);
     }
     current = [];
     gapFrames = 0;
+    jumpConfirm = 0;
   };
 
   for (let i = 0; i < frames.length; i++) {
@@ -301,23 +312,33 @@ export function analyzeAudioBuffer(buffer: AudioBuffer): AudioAnalysisResult {
       if (current.length === 0) {
         current.push(f);
         gapFrames = 0;
+        jumpConfirm = 0;
       } else {
-        // Compute recent median pitch to split legato note jumps
-        const tail = current.slice(-6).map((x) => x.midi);
+        // Compute recent median pitch to split sustained legato note jumps (preserve short vocal scoops/overshoots!)
+        const tail = current.slice(-14).map((x) => x.midi);
         const recentPitch = median(tail);
         const pitchJump = Math.abs(f.midi - recentPitch);
 
-        if (pitchJump > 0.82 && current.length >= 6) {
-          commitSegment();
-          current.push(f);
+        if (pitchJump > 0.92 && current.length >= 12) {
+          jumpConfirm++;
+          if (jumpConfirm >= 4) {
+            // Keep the last frames with the new note so the attack transition curve stays intact
+            const carry = current.splice(Math.max(0, current.length - 3));
+            commitSegment();
+            current = [...carry, f];
+            jumpConfirm = 0;
+          } else {
+            current.push(f);
+          }
         } else {
+          jumpConfirm = 0;
           current.push(f);
           gapFrames = 0;
         }
       }
     } else if (current.length > 0) {
       gapFrames++;
-      if (gapFrames > 8) {
+      if (gapFrames > 16) {
         commitSegment();
       }
     }
@@ -339,26 +360,32 @@ export function analyzeAudioBuffer(buffer: AudioBuffer): AudioAnalysisResult {
 
     const maxSegRms = Math.max(0.001, ...seg.map((s) => s.rms));
 
-    // Sample up to 64 contour points for ultra-smooth red pitch squiggle rendering
-    const contourStep = Math.max(1, Math.floor(seg.length / 64));
-    const contour: PitchContourPoint[] = [];
+    // High-resolution unclipped pitch contour (up to 240 points per note, ±6st so scoops/overshoots escape the blob like Melodyne!)
+    const contourStep = Math.max(1, Math.floor(seg.length / 240));
+    const rawDeltas: number[] = [];
+    const rawIndices: number[] = [];
     for (let i = 0; i < seg.length; i += contourStep) {
-      const s = seg[i];
-      const t = seg.length > 1 ? i / (seg.length - 1) : 0;
-      contour.push({
+      rawIndices.push(i);
+      rawDeltas.push(Math.max(-6.0, Math.min(6.0, seg[i].midi - origMidi)));
+    }
+    if (rawIndices.length > 0 && rawIndices[rawIndices.length - 1] < seg.length - 1) {
+      rawIndices.push(seg.length - 1);
+      rawDeltas.push(Math.max(-6.0, Math.min(6.0, seg[seg.length - 1].midi - origMidi)));
+    }
+
+    // Light single-pass 3-tap denoising (0.12 / 0.76 / 0.12) keeps ALL micro-vibrato & sharp peaks crisp!
+    const contour: PitchContourPoint[] = rawIndices.map((segIdx, k) => {
+      const p0 = rawDeltas[Math.max(0, k - 1)];
+      const p1 = rawDeltas[k];
+      const p2 = rawDeltas[Math.min(rawDeltas.length - 1, k + 1)];
+      const delta = p0 * 0.12 + p1 * 0.76 + p2 * 0.12;
+      const t = seg.length > 1 ? segIdx / (seg.length - 1) : 0;
+      return {
         t,
-        origDelta: Math.max(-2.5, Math.min(2.5, s.midi - origMidi)),
-        amp: Math.min(1, s.rms / maxSegRms),
-      });
-    }
-    if (contour.length > 0 && contour[contour.length - 1].t < 1) {
-      const last = seg[seg.length - 1];
-      contour.push({
-        t: 1,
-        origDelta: Math.max(-2.5, Math.min(2.5, last.midi - origMidi)),
-        amp: Math.min(1, last.rms / maxSegRms),
-      });
-    }
+        origDelta: Math.max(-6.0, Math.min(6.0, delta)),
+        amp: Math.min(1, seg[segIdx].rms / maxSegRms),
+      };
+    });
 
     const buckets = Math.max(20, Math.min(72, Math.round((origEnd - origStart) * 70)));
     const waveformPeaks = buildWaveformPeaks(mono, sampleRate, origStart, origEnd, buckets);
@@ -403,7 +430,7 @@ export function analyzeAudioBuffer(buffer: AudioBuffer): AudioAnalysisResult {
   };
   let unvoiced: FramePitch[] = [];
   const commitUnvoiced = () => {
-    if (unvoiced.length >= 4) {
+    if (unvoiced.length >= 8) {
       const origStart = Math.max(0, unvoiced[0].time - 0.01);
       const origEnd = Math.min(duration, unvoiced[unvoiced.length - 1].time + 0.015);
       const m = nearestNoteMidi((origStart + origEnd) * 0.5);
