@@ -183,41 +183,85 @@ export function simplifyFreehandCurveToNodes(
   const dedup: CustomCurveNode[] = [sorted[0]];
   for (let i = 1; i < sorted.length; i++) {
     const prev = dedup[dedup.length - 1];
-    if (sorted[i].t - prev.t >= 0.008) {
+    if (sorted[i].t - prev.t >= 0.012) {
       dedup.push(sorted[i]);
     }
   }
   if (dedup.length <= 3) return dedup;
 
-  // Preserve endpoints + local extrema (peaks/troughs) + evenly spaced pivots on long flat segments
-  const result: CustomCurveNode[] = [dedup[0]];
-  for (let i = 1; i < dedup.length - 1; i++) {
-    const prev = dedup[i - 1];
-    const curr = dedup[i];
-    const next = dedup[i + 1];
-    const lastKept = result[result.length - 1];
-    const d1 = curr.offset - prev.offset;
-    const d2 = next.offset - curr.offset;
-    const isExtremum = (d1 >= 0 && d2 < 0) || (d1 <= 0 && d2 > 0);
-    const sharpEnough =
-      Math.abs(curr.offset - lastKept.offset) >= 0.07 ||
-      curr.t - lastKept.t >= 0.065;
+  // Light 3-tap denoising so mouse tremor does not spawn cluttered fake nodes
+  const smooth: CustomCurveNode[] = dedup.map((pt, i) => {
+    if (i === 0 || i === dedup.length - 1) return { t: clamp(pt.t, 0, 1), offset: clamp(pt.offset, -6, 6) };
+    const off = 0.22 * dedup[i - 1].offset + 0.56 * pt.offset + 0.22 * dedup[i + 1].offset;
+    return { t: clamp(pt.t, 0, 1), offset: clamp(off, -6, 6) };
+  });
 
-    if ((isExtremum && sharpEnough) || curr.t - lastKept.t >= 0.14) {
+  // Ramer-Douglas-Peucker in perceptual (t, offset * 0.35) space -> keeps true peaks/troughs cleanly!
+  const yScale = 0.35;
+  const keep = new Array<boolean>(smooth.length).fill(false);
+  keep[0] = true;
+  keep[smooth.length - 1] = true;
+
+  const rdp = (lo: number, hi: number, eps: number) => {
+    if (hi <= lo + 1) return;
+    const ax = smooth[lo].t;
+    const ay = smooth[lo].offset * yScale;
+    const bx = smooth[hi].t;
+    const by = smooth[hi].offset * yScale;
+    const dx = bx - ax;
+    const dy = by - ay;
+    const lenSq = dx * dx + dy * dy;
+    let bestDist = -1;
+    let bestIdx = -1;
+    for (let i = lo + 1; i < hi; i++) {
+      const px = smooth[i].t;
+      const py = smooth[i].offset * yScale;
+      let dist: number;
+      if (lenSq < 1e-9) {
+        dist = Math.hypot(px - ax, py - ay);
+      } else {
+        const proj = clamp(((px - ax) * dx + (py - ay) * dy) / lenSq, 0, 1);
+        dist = Math.hypot(px - (ax + proj * dx), py - (ay + proj * dy));
+      }
+      if (dist > bestDist) {
+        bestDist = dist;
+        bestIdx = i;
+      }
+    }
+    if (bestIdx !== -1 && bestDist > eps) {
+      keep[bestIdx] = true;
+      rdp(lo, bestIdx, eps);
+      rdp(bestIdx, hi, eps);
+    }
+  };
+
+  let eps = 0.042;
+  rdp(0, smooth.length - 1, eps);
+  let indices = smooth.map((_, i) => i).filter((i) => keep[i]);
+
+  // If stroke is very busy/long, tighten eps so it stays sparse and easy to drag like Vovious
+  if (indices.length > 16) {
+    keep.fill(false);
+    keep[0] = true;
+    keep[smooth.length - 1] = true;
+    eps = 0.075;
+    rdp(0, smooth.length - 1, eps);
+    indices = smooth.map((_, i) => i).filter((i) => keep[i]);
+  }
+
+  // Enforce clean horizontal separation between inner circle handles
+  const result: CustomCurveNode[] = [];
+  for (let k = 0; k < indices.length; k++) {
+    const pt = smooth[indices[k]];
+    const isEnd = k === indices.length - 1;
+    if (result.length === 0 || isEnd || pt.t - result[result.length - 1].t >= 0.032) {
       result.push({
-        t: clamp(curr.t, 0, 1),
-        offset: Number(clamp(curr.offset, -4, 4).toFixed(3)),
+        t: Number(clamp(pt.t, 0, 1).toFixed(4)),
+        offset: Number(clamp(pt.offset, -6, 6).toFixed(3)),
       });
     }
   }
-  const endPt = dedup[dedup.length - 1];
-  if (endPt.t - result[result.length - 1].t > 0.01) {
-    result.push({
-      t: clamp(endPt.t, 0, 1),
-      offset: Number(clamp(endPt.offset, -4, 4).toFixed(3)),
-    });
-  }
-  return result.slice(0, 32);
+  return result.slice(0, 16);
 }
 
 /**

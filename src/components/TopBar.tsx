@@ -11,6 +11,8 @@ import {
   SlidersHorizontal,
   Square,
   Upload,
+  Volume2,
+  VolumeX,
   Waves,
 } from 'lucide-react';
 import {
@@ -36,6 +38,7 @@ interface MelodyneToolbarProps {
   isRecording: boolean;
   isLooping: boolean;
   isBypassed: boolean;
+  noteAuditionEnabled: boolean;
   keyRoot: number;
   scaleType: ScaleType;
   snapToScale: boolean;
@@ -50,6 +53,7 @@ interface MelodyneToolbarProps {
   onTogglePlay: () => void;
   onToggleLoop: () => void;
   onToggleBypass: () => void;
+  onToggleNoteAudition: () => void;
   onToggleRecord: () => void;
   onImportAudio: () => void;
   onKeyChange: (root: number) => void;
@@ -84,6 +88,7 @@ export const MelodyneToolbar: React.FC<MelodyneToolbarProps> = ({
   isRecording,
   isLooping,
   isBypassed,
+  noteAuditionEnabled,
   keyRoot,
   scaleType,
   snapToScale,
@@ -98,6 +103,7 @@ export const MelodyneToolbar: React.FC<MelodyneToolbarProps> = ({
   onTogglePlay,
   onToggleLoop,
   onToggleBypass,
+  onToggleNoteAudition,
   onToggleRecord,
   onImportAudio,
   onKeyChange,
@@ -294,6 +300,31 @@ export const MelodyneToolbar: React.FC<MelodyneToolbarProps> = ({
             #
           </button>
         </div>
+
+        {/* Toggle auto-audition sound when clicking/dragging notes */}
+        <button
+          onClick={onToggleNoteAudition}
+          title={
+            noteAuditionEnabled
+              ? 'Tự động phát âm thanh khi nhấn nốt: ĐANG BẬT'
+              : 'Tự động phát âm thanh khi nhấn nốt: ĐANG TẮT'
+          }
+          className={`h-[26px] w-[26px] flex items-center justify-center rounded-[2px] border shrink-0 transition-colors ${
+            noteAuditionEnabled
+              ? isClassic
+                ? 'border-[#b56534] bg-white text-[#c9591d]'
+                : 'border-[#e67e32] bg-[#2a231c] text-[#f39a54]'
+              : isClassic
+                ? 'border-[#a7aab2] bg-[#dcdee2] text-[#6d7380] hover:bg-[#e8eaee]'
+                : 'border-[#2e333e] bg-[#20232a] text-[#6c7382] hover:bg-[#2a2e38]'
+          }`}
+        >
+          {noteAuditionEnabled ? (
+            <Volume2 className="w-3.5 h-3.5" />
+          ) : (
+            <VolumeX className="w-3.5 h-3.5" />
+          )}
+        </button>
 
         {/* Classic 6-Tool Beveled Melodyne Strip (exact look from screenshot!) */}
         <div

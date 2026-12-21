@@ -1,4 +1,5 @@
 #include "PluginEditor.h"
+#include <functional>
 
 namespace {
 constexpr float kMenuBarH = 26.0f;
@@ -272,6 +273,10 @@ ToneBlobAudioProcessorEditor::~ToneBlobAudioProcessorEditor() {
     setLookAndFeel(nullptr);
 }
 
+void ToneBlobAudioProcessorEditor::visibilityChanged() {
+    if (isVisible()) grabKeyboardFocus();
+}
+
 void ToneBlobAudioProcessorEditor::applyTheme() {
     lnf.darkMode = darkMode;
     keyBox.setColour(juce::ComboBox::textColourId, darkMode ? juce::Colour(0xffe6e8ec) : juce::Colour(0xff1c1f24));
@@ -324,6 +329,8 @@ void ToneBlobAudioProcessorEditor::timerCallback() {
             hoveredNoteIndex = -1;
             voviousNoteIndex = -1;
             hoveredVoviousHandle = VoviousHandle::None;
+            editorPlayheadSample = 0;
+            editorIsPlaying = false;
             needsRepaint = true;
         }
         hostBpm = std::clamp(src->lastHostBpm.load(std::memory_order_relaxed), 40.0, 240.0);
@@ -353,6 +360,17 @@ void ToneBlobAudioProcessorEditor::timerCallback() {
         const int64_t pph = src->previewPlayheadSample.load(std::memory_order_relaxed);
         const int bpmInt = static_cast<int>(std::round(hostBpm));
         const bool aud = src->auditionActiveFlag.load(std::memory_order_relaxed);
+        const int audMode = src->auditionMode.load(std::memory_order_relaxed);
+        const bool phraseActive = (aud && audMode == 2);
+        if (phraseActive) {
+            if (pph >= 0) editorPlayheadSample = pph;
+            editorIsPlaying = true;
+        } else if (editorIsPlaying) {
+            // Reached end or stopped cleanly — keep editorPlayheadSample right where it finished!
+            if (pph >= 0) editorPlayheadSample = pph;
+            editorIsPlaying = false;
+            needsRepaint = true;
+        }
         const size_t nCnt = src->detectedNotes.size();
         if (ph != lastTimerPh || pph != lastTimerPrevPh || bpmInt != lastTimerBpm
             || nCnt != lastTimerNoteCount || aud != lastTimerAudition) {
@@ -447,7 +465,12 @@ juce::Rectangle<float> ToneBlobAudioProcessorEditor::getPlayToggleRect() const n
     return { 242.0f, kMenuBarH + 8.0f, 26.0f, 26.0f };
 }
 
-void ToneBlobAudioProcessorEditor::auditionNoteAt(int index) const noexcept {
+juce::Rectangle<float> ToneBlobAudioProcessorEditor::getAuditionToggleRect() const noexcept {
+    return { 272.0f, kMenuBarH + 8.0f, 26.0f, 26.0f };
+}
+
+void ToneBlobAudioProcessorEditor::auditionNoteAt(int index, bool force) const noexcept {
+    if (!force && !noteAuditionEnabled) return;
     auto* src = getPrimaryARASource();
     if (src == nullptr || index < 0 || static_cast<size_t>(index) >= src->detectedNotes.size()) return;
     const auto& b = src->detectedNotes[static_cast<size_t>(index)];
@@ -456,6 +479,40 @@ void ToneBlobAudioProcessorEditor::auditionNoteAt(int index) const noexcept {
     const float formant = isBypassed ? 0.0f : b.formantShift;
     const float gain = isBypassed ? 0.0f : b.gainDb;
     src->triggerNoteAudition(b.startSample, b.endSample, shift, formant, gain);
+}
+
+void ToneBlobAudioProcessorEditor::stopEditorPlayback() {
+    if (auto* src = getPrimaryARASource()) {
+        const int64_t pph = src->previewPlayheadSample.load(std::memory_order_relaxed);
+        if (pph >= 0) editorPlayheadSample = pph;
+        src->stopAudition();
+    }
+    editorIsPlaying = false;
+    repaint();
+}
+
+void ToneBlobAudioProcessorEditor::startEditorPlaybackFrom(int64_t sample) {
+    auto* src = getPrimaryARASource();
+    if (src == nullptr) return;
+    const double sr = std::max(8000.0, src->getSampleRate());
+    const int64_t safeStart = std::max<int64_t>(0, sample);
+    int64_t clipEnd = std::max<int64_t>(0, src->getSampleCount());
+    if (!src->detectedNotes.empty()) {
+        clipEnd = std::max(clipEnd, src->detectedNotes.back().endSample);
+    }
+    // Inside clip: play through end (+1.5s tail). Outside/past clip end: keep rolling silently for 30s like Melodyne!
+    const int64_t endSamp = (safeStart < clipEnd - 64)
+        ? (clipEnd + static_cast<int64_t>(sr * 1.5))
+        : (safeStart + static_cast<int64_t>(sr * 30.0));
+    editorPlayheadSample = safeStart;
+    editorIsPlaying = true;
+    src->triggerPhrasePreview(safeStart, endSamp);
+    repaint();
+}
+
+void ToneBlobAudioProcessorEditor::toggleEditorPlayback() {
+    if (editorIsPlaying) stopEditorPlayback();
+    else startEditorPlaybackFrom(editorPlayheadSample);
 }
 
 juce::Rectangle<float> ToneBlobAudioProcessorEditor::getModeToggleRect(int index) const noexcept {
@@ -636,7 +693,7 @@ void ToneBlobAudioProcessorEditor::openMenuPopup(int menuIndex) {
         m.addItem(31, "Note Leveling Macro...");
         m.addItem(32, "Tail Vibrato Generator...");
     } else {
-        m.addItem(40, "MeLuadyne v1.2.1 (ARA2 VST3)", false);
+        m.addItem(40, "MeLuadyne v1.2.3 (ARA2 VST3)", false);
         m.addSeparator();
         m.addItem(41, "Right-click hold + drag: Tool Palette", false);
         m.addItem(42, "Double-click note: Snap to Scale", false);
@@ -858,33 +915,523 @@ void ToneBlobAudioProcessorEditor::openLevelMacroPopup() {
 }
 
 void ToneBlobAudioProcessorEditor::openVibratoPopup() {
-    juce::PopupMenu m;
-    m.addSectionHeader("Tail Vibrato Generator");
-    m.addItem(1, "Natural (38c / 42% / 5.4 Hz)");
-    m.addItem(2, "Ballad (54c / 32% / 5.1 Hz)");
-    m.addItem(3, "Pop (30c / 48% / 6.0 Hz)");
-    m.addItem(4, "R&B (68c / 26% / 6.4 Hz)");
-    m.addSeparator();
-    m.addItem(5, "Disable Vibrato");
-    const auto r = getMacroBtnRect(3).toNearestInt();
-    m.showMenuAsync(juce::PopupMenu::Options().withTargetScreenArea(localAreaToGlobal(r)), [this](int res) {
-        auto* src = getPrimaryARASource();
-        if (!src || res == 0) return;
-        pushUndo();
-        for (size_t i = 0; i < src->detectedNotes.size(); ++i) {
-            if (!selectedNoteIndices.empty() && selectedNoteIndices.count(static_cast<int>(i)) == 0) continue;
-            auto& b = src->detectedNotes[i];
-            if (b.isSibilant) continue;
-            if (res == 5) { b.vibEnabled = false; b.vibDepthCents = 0.0f; continue; }
-            b.vibEnabled = true;
-            if (res == 1) { b.vibDepthCents = 38.0f; b.vibOnsetPct = 42.0f; b.vibRateHz = 5.4f; b.vibNaturalPct = 78.0f; b.vibFadeInPct = 45.0f; }
-            else if (res == 2) { b.vibDepthCents = 54.0f; b.vibOnsetPct = 32.0f; b.vibRateHz = 5.1f; b.vibNaturalPct = 85.0f; b.vibFadeInPct = 52.0f; }
-            else if (res == 3) { b.vibDepthCents = 30.0f; b.vibOnsetPct = 48.0f; b.vibRateHz = 6.0f; b.vibNaturalPct = 55.0f; b.vibFadeInPct = 38.0f; }
-            else if (res == 4) { b.vibDepthCents = 68.0f; b.vibOnsetPct = 26.0f; b.vibRateHz = 6.4f; b.vibNaturalPct = 70.0f; b.vibFadeInPct = 40.0f; }
-        }
-        syncNotesToAudio();
+    if (vibPanelOpen) {
+        vibPanelOpen = false;
+        activeVibSlider = -1;
+        hoveredVibBtn = -1;
         repaint();
-    });
+        return;
+    }
+    if (auto* src = getPrimaryARASource()) {
+        int refIdx = -1;
+        if (primarySelectedIndex >= 0 && static_cast<size_t>(primarySelectedIndex) < src->detectedNotes.size())
+            refIdx = primarySelectedIndex;
+        else if (!selectedNoteIndices.empty()) {
+            const int first = *selectedNoteIndices.begin();
+            if (first >= 0 && static_cast<size_t>(first) < src->detectedNotes.size()) refIdx = first;
+        }
+        if (refIdx >= 0) {
+            const auto& b = src->detectedNotes[static_cast<size_t>(refIdx)];
+            if (b.vibEnabled && b.vibDepthCents > 0.1f) {
+                vibDepthCents = std::clamp(b.vibDepthCents, 0.0f, 120.0f);
+                vibOnsetPct = std::clamp(b.vibOnsetPct, 0.0f, 85.0f);
+                vibRateHz = std::clamp(b.vibRateHz, 2.5f, 9.0f);
+                vibNaturalPct = std::clamp(b.vibNaturalPct, 0.0f, 100.0f);
+                vibFadeInPct = std::clamp(b.vibFadeInPct, 10.0f, 100.0f);
+                vibTailDropCents = std::clamp(b.vibTailDropCents, -45.0f, 45.0f);
+            }
+        }
+    }
+    vibPanelOpen = true;
+    activeVibSlider = -1;
+    hoveredVibBtn = -1;
+    repaint();
+}
+
+std::vector<toneblob::CurveNode> ToneBlobAudioProcessorEditor::simplifyCurveToVoviousNodes(
+    const std::vector<toneblob::CurveNode>& raw) {
+    if (raw.size() <= 2) return raw;
+    auto sorted = raw;
+    std::sort(sorted.begin(), sorted.end(), [](const auto& a, const auto& b) { return a.t < b.t; });
+    std::vector<toneblob::CurveNode> dedup;
+    dedup.push_back({ std::clamp(sorted.front().t, 0.0f, 1.0f), std::clamp(sorted.front().offset, -6.0f, 6.0f) });
+    for (size_t i = 1; i < sorted.size(); ++i) {
+        const float tn = std::clamp(sorted[i].t, 0.0f, 1.0f);
+        if (tn - dedup.back().t >= 0.012f) {
+            dedup.push_back({ tn, std::clamp(sorted[i].offset, -6.0f, 6.0f) });
+        }
+    }
+    if (dedup.size() <= 3) return dedup;
+
+    // 3-tap denoise so hand jitter never spawns cluttered overlapping dots
+    std::vector<toneblob::CurveNode> smooth(dedup.size());
+    for (size_t i = 0; i < dedup.size(); ++i) {
+        if (i == 0 || i + 1 == dedup.size()) {
+            smooth[i] = dedup[i];
+        } else {
+            const float off = 0.22f * dedup[i - 1].offset + 0.56f * dedup[i].offset + 0.22f * dedup[i + 1].offset;
+            smooth[i] = { dedup[i].t, std::clamp(off, -6.0f, 6.0f) };
+        }
+    }
+
+    // Ramer-Douglas-Peucker in perceptual (t, offset * 0.35) space -> clean peak/valley nodes
+    const float yScale = 0.35f;
+    std::vector<bool> keep(smooth.size(), false);
+    keep.front() = true;
+    keep.back() = true;
+
+    std::function<void(size_t, size_t, float)> rdp = [&](size_t lo, size_t hi, float eps) {
+        if (hi <= lo + 1) return;
+        const float ax = smooth[lo].t;
+        const float ay = smooth[lo].offset * yScale;
+        const float bx = smooth[hi].t;
+        const float by = smooth[hi].offset * yScale;
+        const float dx = bx - ax;
+        const float dy = by - ay;
+        const float lenSq = dx * dx + dy * dy;
+        float bestDist = -1.0f;
+        size_t bestIdx = lo;
+        for (size_t i = lo + 1; i < hi; ++i) {
+            const float px = smooth[i].t;
+            const float py = smooth[i].offset * yScale;
+            float dist = 0.0f;
+            if (lenSq < 1e-9f) {
+                dist = std::hypot(px - ax, py - ay);
+            } else {
+                const float proj = std::clamp(((px - ax) * dx + (py - ay) * dy) / lenSq, 0.0f, 1.0f);
+                dist = std::hypot(px - (ax + proj * dx), py - (ay + proj * dy));
+            }
+            if (dist > bestDist) {
+                bestDist = dist;
+                bestIdx = i;
+            }
+        }
+        if (bestDist > eps && bestIdx > lo && bestIdx < hi) {
+            keep[bestIdx] = true;
+            rdp(lo, bestIdx, eps);
+            rdp(bestIdx, hi, eps);
+        }
+    };
+
+    rdp(0, smooth.size() - 1, 0.042f);
+    std::vector<size_t> indices;
+    for (size_t i = 0; i < smooth.size(); ++i) if (keep[i]) indices.push_back(i);
+
+    if (indices.size() > 16) {
+        std::fill(keep.begin(), keep.end(), false);
+        keep.front() = true;
+        keep.back() = true;
+        rdp(0, smooth.size() - 1, 0.075f);
+        indices.clear();
+        for (size_t i = 0; i < smooth.size(); ++i) if (keep[i]) indices.push_back(i);
+    }
+
+    std::vector<toneblob::CurveNode> result;
+    for (size_t k = 0; k < indices.size(); ++k) {
+        const auto& pt = smooth[indices[k]];
+        const bool isEnd = (k + 1 == indices.size());
+        if (result.empty() || isEnd || pt.t - result.back().t >= 0.032f) {
+            result.push_back({ pt.t, pt.offset });
+        }
+        if (result.size() >= 16) break;
+    }
+    return result;
+}
+
+std::vector<toneblob::CurveNode> ToneBlobAudioProcessorEditor::bakeVibratoNodes(
+    const toneblob::NoteBlob& b, double sr,
+    float depthCents, float onsetPct, float rateHz,
+    float naturalPct, float fadeInPct, float tailDropCents) {
+    toneblob::NoteBlob tmp = b;
+    tmp.vibEnabled = true;
+    tmp.vibDepthCents = depthCents;
+    tmp.vibOnsetPct = onsetPct;
+    tmp.vibRateHz = rateHz;
+    tmp.vibNaturalPct = naturalPct;
+    tmp.vibFadeInPct = fadeInPct;
+    tmp.vibTailDropCents = tailDropCents;
+
+    const float onset = std::clamp(onsetPct / 100.0f, 0.0f, 0.90f);
+    std::vector<toneblob::CurveNode> raw;
+    raw.push_back({ 0.0f, 0.0f });
+    if (onset > 0.14f) raw.push_back({ onset * 0.5f, 0.0f });
+    raw.push_back({ onset, 0.0f });
+
+    constexpr int kSamples = 72;
+    for (int i = 1; i <= kSamples; ++i) {
+        const float u = static_cast<float>(i) / static_cast<float>(kSamples);
+        const float tNorm = std::clamp(onset + (1.0f - onset) * u, 0.0f, 1.0f);
+        const float off = std::clamp(toneblob::OfflinePitchEngine::evaluateTailVibrato(tmp, tNorm, sr), -6.0f, 6.0f);
+        raw.push_back({ tNorm, off });
+    }
+    return simplifyCurveToVoviousNodes(raw);
+}
+
+juce::Rectangle<float> ToneBlobAudioProcessorEditor::getDraftBarBounds(
+    const toneblob::NoteBlob& b, double sr, const juce::Rectangle<float>& plot) const noexcept {
+    constexpr float kBarW = 56.0f;
+    constexpr float kBarH = 28.0f;
+    const float x1 = timeToScreenX(static_cast<double>(b.startSample) / sr, plot);
+    const float x2 = timeToScreenX(static_cast<double>(b.endSample) / sr, plot);
+    const float bw = std::max(10.0f, x2 - x1);
+    float lastX = x2;
+    float minY = midiToScreenY(b.targetMidi, plot);
+    if (!draftCurveNodes.empty()) {
+        lastX = x1 + draftCurveNodes.back().t * bw;
+        for (const auto& nd : draftCurveNodes) {
+            minY = std::min(minY, midiToScreenY(b.targetMidi + nd.offset, plot));
+        }
+    }
+    const float bx = std::clamp(lastX - kBarW * 0.25f, plot.getX() + 6.0f, plot.getRight() - kBarW - 6.0f);
+    const float by = std::clamp(minY - kBarH - 12.0f, plot.getY() + 6.0f, plot.getBottom() - kBarH - 6.0f);
+    return { bx, by, kBarW, kBarH };
+}
+
+void ToneBlobAudioProcessorEditor::commitDraftCurve() {
+    if (draftCurveNoteIndex >= 0) {
+        if (auto* src = getPrimaryARASource()) {
+            if (static_cast<size_t>(draftCurveNoteIndex) < src->detectedNotes.size()) {
+                src->detectedNotes[static_cast<size_t>(draftCurveNoteIndex)].customCurve = draftCurveNodes;
+                syncNotesToAudio();
+            }
+        }
+    }
+    draftCurveNoteIndex = -1;
+    draftCurveNodes.clear();
+    draftCurveBackup.clear();
+    dragCurveNodeIndex = -1;
+    hoveredCurveNodeIndex = -1;
+    hoveredDraftBtn = 0;
+    repaint();
+}
+
+void ToneBlobAudioProcessorEditor::cancelDraftCurve() {
+    if (draftCurveNoteIndex >= 0) {
+        if (auto* src = getPrimaryARASource()) {
+            if (static_cast<size_t>(draftCurveNoteIndex) < src->detectedNotes.size()) {
+                src->detectedNotes[static_cast<size_t>(draftCurveNoteIndex)].customCurve = draftCurveBackup;
+                syncNotesToAudio();
+            }
+        }
+    }
+    draftCurveNoteIndex = -1;
+    draftCurveNodes.clear();
+    draftCurveBackup.clear();
+    dragCurveNodeIndex = -1;
+    hoveredCurveNodeIndex = -1;
+    hoveredDraftBtn = 0;
+    repaint();
+}
+
+juce::Rectangle<float> ToneBlobAudioProcessorEditor::getVibPanelBounds() const noexcept {
+    constexpr float kW = 326.0f;
+    constexpr float kH = 414.0f;
+    const auto anchor = getMacroBtnRect(3);
+    const float px = std::clamp(anchor.getRight() - kW, 8.0f, std::max(8.0f, static_cast<float>(getWidth()) - kW - 8.0f));
+    const float py = std::clamp(kMenuBarH + kToolbarH + 6.0f, 8.0f, std::max(8.0f, static_cast<float>(getHeight()) - kH - 8.0f));
+    return { px, py, kW, kH };
+}
+
+juce::Rectangle<float> ToneBlobAudioProcessorEditor::getVibPresetRect(int index) const noexcept {
+    const auto p = getVibPanelBounds();
+    const float innerW = p.getWidth() - 28.0f;
+    const float gap = 5.0f;
+    const float y = p.getY() + 118.0f;
+    // Slightly wider first & last buttons to fit Vietnamese labels cleanly
+    const float weights[5] = { 1.15f, 0.92f, 0.72f, 0.76f, 1.25f };
+    float totalW = 0.0f;
+    for (float w : weights) totalW += w;
+    float x = p.getX() + 14.0f;
+    for (int i = 0; i < 5; ++i) {
+        const float bw = (innerW - gap * 4.0f) * (weights[i] / totalW);
+        if (i == index) return { x, y, bw, 25.0f };
+        x += bw + gap;
+    }
+    return {};
+}
+
+juce::Rectangle<float> ToneBlobAudioProcessorEditor::getVibSliderRect(int index) const noexcept {
+    const auto p = getVibPanelBounds();
+    const float lx = p.getX() + 14.0f;
+    const float fullW = p.getWidth() - 28.0f;
+    const float halfW = (fullW - 14.0f) * 0.5f;
+    const float row0 = p.getY() + 174.0f;
+    constexpr float kStep = 41.0f;
+    if (index == 0) return { lx, row0 + kStep * 0.0f, fullW, 18.0f };
+    if (index == 1) return { lx, row0 + kStep * 1.0f, fullW, 18.0f };
+    if (index == 2) return { lx, row0 + kStep * 2.0f, fullW, 18.0f };
+    if (index == 3) return { lx, row0 + kStep * 3.0f, fullW, 18.0f };
+    if (index == 4) return { lx, row0 + kStep * 4.0f, halfW, 18.0f };
+    if (index == 5) return { lx + halfW + 14.0f, row0 + kStep * 4.0f, halfW, 18.0f };
+    return {};
+}
+
+juce::Rectangle<float> ToneBlobAudioProcessorEditor::getVibFooterBtnRect(int index) const noexcept {
+    const auto p = getVibPanelBounds();
+    const float y = p.getBottom() - 40.0f;
+    if (index == 0) return { p.getX() + 14.0f, y, 126.0f, 28.0f };     // Vẽ line (Vovious)
+    if (index == 1) return { p.getRight() - 134.0f, y, 50.0f, 28.0f };  // Đóng
+    if (index == 2) return { p.getRight() - 78.0f, y, 64.0f, 28.0f };   // Áp dụng
+    return {};
+}
+
+void ToneBlobAudioProcessorEditor::applyVibratoParamsToSelected(bool enabled) {
+    auto* src = getPrimaryARASource();
+    if (!src) return;
+    pushUndo();
+    for (size_t i = 0; i < src->detectedNotes.size(); ++i) {
+        if (!selectedNoteIndices.empty() && selectedNoteIndices.count(static_cast<int>(i)) == 0) continue;
+        auto& b = src->detectedNotes[i];
+        if (b.isSibilant) continue;
+        b.vibEnabled = enabled && vibDepthCents > 0.1f;
+        b.vibDepthCents = b.vibEnabled ? vibDepthCents : 0.0f;
+        b.vibOnsetPct = vibOnsetPct;
+        b.vibRateHz = vibRateHz;
+        b.vibNaturalPct = vibNaturalPct;
+        b.vibFadeInPct = vibFadeInPct;
+        b.vibTailDropCents = vibTailDropCents;
+    }
+    syncNotesToAudio();
+    repaint();
+}
+
+void ToneBlobAudioProcessorEditor::bakeVibratoToVoviousDraw() {
+    auto* src = getPrimaryARASource();
+    if (!src || src->detectedNotes.empty()) {
+        vibPanelOpen = false;
+        repaint();
+        return;
+    }
+    int targetIdx = -1;
+    if (primarySelectedIndex >= 0 && static_cast<size_t>(primarySelectedIndex) < src->detectedNotes.size())
+        targetIdx = primarySelectedIndex;
+    else if (!selectedNoteIndices.empty()) {
+        const int first = *selectedNoteIndices.begin();
+        if (first >= 0 && static_cast<size_t>(first) < src->detectedNotes.size()) targetIdx = first;
+    } else {
+        targetIdx = 0;
+    }
+    const double sr = std::max(8000.0, src->getSampleRate());
+    pushUndo();
+    auto& b = src->detectedNotes[static_cast<size_t>(targetIdx)];
+    draftCurveBackup = b.customCurve;
+    draftCurveNodes = bakeVibratoNodes(b, sr, vibDepthCents, vibOnsetPct, vibRateHz, vibNaturalPct, vibFadeInPct, vibTailDropCents);
+    draftCurveNoteIndex = targetIdx;
+    b.vibEnabled = false;
+    b.customCurve = draftCurveNodes;
+    selectedNoteIndices.clear();
+    selectedNoteIndices.insert(targetIdx);
+    primarySelectedIndex = targetIdx;
+    vibPanelOpen = false;
+    activeVibSlider = -1;
+    hoveredVibBtn = -1;
+    activeTool = ToolMode::Draw;
+    voviousNoteIndex = -1;
+    hoveredVoviousHandle = VoviousHandle::None;
+    setMouseCursor(getActiveToolCursor());
+    syncNotesToAudio();
+    repaint();
+}
+
+void ToneBlobAudioProcessorEditor::paintVibratoPanel(juce::Graphics& g, int selectedCount) const {
+    const auto p = getVibPanelBounds();
+
+    // Soft drop shadow
+    g.setColour(juce::Colour(0x70000000));
+    g.fillRoundedRectangle(p.translated(0.0f, 6.0f), 8.0f);
+
+    // Dark panel body matching web UI
+    g.setColour(juce::Colour(0xff1c1f26));
+    g.fillRoundedRectangle(p, 7.0f);
+    g.setColour(juce::Colour(0xff353944));
+    g.drawRoundedRectangle(p, 7.0f, 1.0f);
+
+    // Header: orange vibrato icon + title + note count
+    const float hx = p.getX() + 14.0f;
+    const float hy = p.getY() + 18.0f;
+    g.setColour(juce::Colour(0xffe67e32));
+    for (int row = 0; row < 3; ++row) {
+        juce::Path wp;
+        const float wy = hy - 4.0f + static_cast<float>(row) * 4.0f;
+        wp.startNewSubPath(hx, wy);
+        wp.cubicTo(hx + 3.0f, wy - 3.0f, hx + 5.0f, wy + 3.0f, hx + 8.0f, wy);
+        wp.cubicTo(hx + 10.0f, wy - 2.0f, hx + 12.0f, wy + 2.0f, hx + 14.0f, wy);
+        g.strokePath(wp, juce::PathStrokeType(1.35f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+    }
+    g.setColour(juce::Colours::white);
+    g.setFont(juce::Font(12.5f, juce::Font::bold));
+    g.drawText(juce::String::fromUTF8("Ch\u1ec9nh rung cu\u1ed1i ch\u1eef (Vibrato)"),
+               static_cast<int>(hx + 20.0f), static_cast<int>(p.getY() + 7.0f), 220, 22, juce::Justification::centredLeft);
+    g.setColour(juce::Colour(0xff9aa0ad));
+    g.setFont(juce::Font(11.0f, juce::Font::plain));
+    g.drawText(juce::String(std::max(1, selectedCount)) + juce::String::fromUTF8(" n\u1ed1t"),
+               static_cast<int>(p.getRight() - 62.0f), static_cast<int>(p.getY() + 7.0f), 48, 22, juce::Justification::centredRight);
+
+    // Preview box
+    const juce::Rectangle<float> pv(p.getX() + 14.0f, p.getY() + 36.0f, p.getWidth() - 28.0f, 70.0f);
+    g.setColour(juce::Colour(0xff23262e));
+    g.fillRoundedRectangle(pv, 4.0f);
+    g.setColour(juce::Colour(0xff383c47));
+    g.drawRoundedRectangle(pv, 4.0f, 1.0f);
+
+    // Subtle horizontal grid lines inside preview
+    g.setColour(juce::Colour(0x18ffffff));
+    g.drawHorizontalLine(static_cast<int>(pv.getY() + pv.getHeight() * 0.28f), pv.getX() + 1.0f, pv.getRight() - 1.0f);
+    g.drawHorizontalLine(static_cast<int>(pv.getCentreY()), pv.getX() + 1.0f, pv.getRight() - 1.0f);
+    g.drawHorizontalLine(static_cast<int>(pv.getY() + pv.getHeight() * 0.72f), pv.getX() + 1.0f, pv.getRight() - 1.0f);
+
+    // Magenta note blob silhouette
+    const float bx1 = pv.getX() + 8.0f;
+    const float bx2 = pv.getRight() - 8.0f;
+    const float bLen = bx2 - bx1;
+    const float bCy = pv.getCentreY();
+    juce::Path blob;
+    blob.startNewSubPath(bx1, bCy);
+    for (int i = 0; i <= 48; ++i) {
+        const float u = static_cast<float>(i) / 48.0f;
+        const float env = std::sin(u * kPi) * 0.35f + (u > 0.05f && u < 0.92f ? 0.65f : 0.0f);
+        const float h = 9.0f * std::min(1.0f, env);
+        blob.lineTo(bx1 + u * bLen, bCy - h);
+    }
+    for (int i = 48; i >= 0; --i) {
+        const float u = static_cast<float>(i) / 48.0f;
+        const float env = std::sin(u * kPi) * 0.35f + (u > 0.05f && u < 0.92f ? 0.65f : 0.0f);
+        const float h = 9.0f * std::min(1.0f, env);
+        blob.lineTo(bx1 + u * bLen, bCy + h);
+    }
+    blob.closeSubPath();
+    g.setColour(juce::Colour(0xc8a2186e));
+    g.fillPath(blob);
+
+    // Vertical dashed yellow onset line + label
+    const float onsetFrac = std::clamp(vibOnsetPct / 100.0f, 0.0f, 0.85f);
+    const float onsetX = bx1 + onsetFrac * bLen;
+    const float dash[2] = { 3.0f, 3.0f };
+    g.setColour(juce::Colour(0xffd4af37));
+    g.drawDashedLine(juce::Line<float>(onsetX, pv.getY() + 6.0f, onsetX, pv.getBottom() - 6.0f), dash, 2, 1.0f);
+    g.setFont(juce::Font(9.5f, juce::Font::bold));
+    g.drawText(juce::String(static_cast<int>(std::round(vibOnsetPct))) + "%",
+               static_cast<int>(onsetX + 3.0f), static_cast<int>(pv.getY() + 5.0f), 32, 12, juce::Justification::centredLeft);
+
+    // White cosine-eased sine vibrato curve
+    juce::Path curve;
+    constexpr int kPvPts = 120;
+    for (int i = 0; i <= kPvPts; ++i) {
+        const float u = static_cast<float>(i) / static_cast<float>(kPvPts);
+        float offsetSemi = 0.0f;
+        if (u > onsetFrac && vibDepthCents > 0.1f) {
+            const float span = std::max(0.05f, 1.0f - onsetFrac);
+            const float localT = std::clamp((u - onsetFrac) / span, 0.0f, 1.0f);
+            const float fadeFrac = std::clamp(vibFadeInPct / 100.0f, 0.08f, 1.0f);
+            const float rawIn = std::clamp(localT / fadeFrac, 0.0f, 1.0f);
+            const float fadeEnv = 0.5f - 0.5f * std::cos(rawIn * kPi);
+            const float nat = std::clamp(vibNaturalPct / 100.0f, 0.0f, 1.0f);
+            const float rateMod = 1.0f + nat * 0.08f * (localT - 0.3f);
+            const float phase = 2.0f * kPi * vibRateHz * (localT * span * 1.15f) * rateMod;
+            const float tailDrop = (vibTailDropCents / 100.0f) * localT * localT;
+            offsetSemi = (vibDepthCents / 100.0f) * fadeEnv * std::sin(phase) + tailDrop;
+        }
+        const float px = bx1 + u * bLen;
+        const float py = std::clamp(bCy - offsetSemi * 15.0f, pv.getY() + 5.0f, pv.getBottom() - 5.0f);
+        if (i == 0) curve.startNewSubPath(px, py); else curve.lineTo(px, py);
+    }
+    g.setColour(juce::Colours::white);
+    g.strokePath(curve, juce::PathStrokeType(1.65f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+
+    // 5 Preset buttons
+    const char* presetLabels[5] = {
+        "T\u1ef1 nhi\u00ean", "Ballad", "Pop", "R&B", "T\u1eaft rung"
+    };
+    g.setFont(juce::Font(11.0f, juce::Font::plain));
+    for (int i = 0; i < 5; ++i) {
+        const auto br = getVibPresetRect(i);
+        const bool hov = (hoveredVibBtn == i);
+        g.setColour(hov ? juce::Colour(0xff383d4a) : juce::Colour(0xff292d37));
+        g.fillRoundedRectangle(br, 3.0f);
+        g.setColour(hov ? juce::Colour(0xffe67e32) : juce::Colour(0xff424754));
+        g.drawRoundedRectangle(br, 3.0f, 1.0f);
+        g.setColour(juce::Colours::white);
+        g.drawText(juce::String::fromUTF8(presetLabels[i]), br.toNearestInt(), juce::Justification::centred);
+    }
+
+    // Sliders
+    auto drawSlider = [&](int idx, const char* labelUtf8, const juce::String& valText, float normVal) {
+        const auto srRect = getVibSliderRect(idx);
+        const bool isHalf = (idx >= 4);
+        g.setFont(juce::Font(11.0f, juce::Font::plain));
+        g.setColour(juce::Colour(0xffb8becb));
+        g.drawText(juce::String::fromUTF8(labelUtf8),
+                   static_cast<int>(srRect.getX()), static_cast<int>(srRect.getY() - 18.0f),
+                   static_cast<int>(srRect.getWidth() * (isHalf ? 0.65f : 0.78f)), 16, juce::Justification::centredLeft);
+        g.setColour(juce::Colours::white);
+        g.setFont(juce::Font(11.0f, juce::Font::bold));
+        g.drawText(valText,
+                   static_cast<int>(srRect.getX() + srRect.getWidth() * (isHalf ? 0.62f : 0.72f)),
+                   static_cast<int>(srRect.getY() - 18.0f),
+                   static_cast<int>(srRect.getWidth() * (isHalf ? 0.38f : 0.28f)), 16, juce::Justification::centredRight);
+
+        const float cy = srRect.getCentreY();
+        const float tx1 = srRect.getX() + 5.0f;
+        const float tx2 = srRect.getRight() - 5.0f;
+        g.setColour(juce::Colour(0xff3c414d));
+        g.fillRoundedRectangle(tx1, cy - 2.0f, tx2 - tx1, 4.0f, 2.0f);
+
+        const float frac = std::clamp(normVal, 0.0f, 1.0f);
+        const float thumbX = tx1 + frac * (tx2 - tx1);
+        g.setColour(activeVibSlider == idx ? juce::Colour(0xffff9a47) : juce::Colour(0xffe67e32));
+        g.fillEllipse(thumbX - 5.5f, cy - 5.5f, 11.0f, 11.0f);
+        g.setColour(juce::Colour(0xff1c1f26));
+        g.drawEllipse(thumbX - 5.5f, cy - 5.5f, 11.0f, 11.0f, 1.0f);
+    };
+
+    drawSlider(0, "C\u01b0\u1eddng \u0111\u1ed9 rung (Depth)",
+               juce::String(static_cast<int>(std::round(vibDepthCents))) + juce::String::fromUTF8("\u00a2"),
+               vibDepthCents / 120.0f);
+    drawSlider(1, "B\u1eaft \u0111\u1ea7u rung (Onset)",
+               juce::String(static_cast<int>(std::round(vibOnsetPct))) + "%",
+               vibOnsetPct / 85.0f);
+    drawSlider(2, "Nhanh / Ch\u1eadm (Rate)",
+               juce::String(vibRateHz, 1) + " Hz",
+               (vibRateHz - 2.5f) / 6.5f);
+    drawSlider(3, "\u0110\u1ed9 t\u1ef1 nhi\u00ean (Naturalness)",
+               juce::String(static_cast<int>(std::round(vibNaturalPct))) + "%",
+               vibNaturalPct / 100.0f);
+    drawSlider(4, "V\u00e0o m\u01b0\u1ee3t",
+               juce::String(static_cast<int>(std::round(vibFadeInPct))) + "%",
+               (vibFadeInPct - 10.0f) / 90.0f);
+    drawSlider(5, "L\u01a1i \u0111u\u00f4i",
+               (vibTailDropCents > 0.0f ? "+" : "") + juce::String(static_cast<int>(std::round(vibTailDropCents))) + juce::String::fromUTF8("\u00a2"),
+               (vibTailDropCents + 45.0f) / 90.0f);
+
+    // Subtle divider above footer
+    g.setColour(juce::Colour(0xff2e323d));
+    g.drawHorizontalLine(static_cast<int>(p.getBottom() - 50.0f), p.getX() + 14.0f, p.getRight() - 14.0f);
+
+    // Footer buttons: Vẽ line (Vovious), Đóng, Áp dụng
+    const auto bBake = getVibFooterBtnRect(0);
+    g.setColour(hoveredVibBtn == 10 ? juce::Colour(0xff383d4a) : juce::Colour(0xff282c36));
+    g.fillRoundedRectangle(bBake, 4.0f);
+    g.setColour(hoveredVibBtn == 10 ? juce::Colour(0xffe67e32) : juce::Colour(0xff4a5060));
+    g.drawRoundedRectangle(bBake, 4.0f, 1.0f);
+    g.setColour(juce::Colours::white);
+    g.setFont(juce::Font(11.0f, juce::Font::bold));
+    g.drawText(juce::String::fromUTF8("V\u1ebd line (Vovious)"), bBake.toNearestInt(), juce::Justification::centred);
+
+    const auto bClose = getVibFooterBtnRect(1);
+    if (hoveredVibBtn == 11) {
+        g.setColour(juce::Colour(0xff2c303a));
+        g.fillRoundedRectangle(bClose, 4.0f);
+    }
+    g.setColour(juce::Colour(0xffb8becb));
+    g.setFont(juce::Font(11.5f, juce::Font::plain));
+    g.drawText(juce::String::fromUTF8("\u0110\u00f3ng"), bClose.toNearestInt(), juce::Justification::centred);
+
+    const auto bApply = getVibFooterBtnRect(2);
+    g.setColour(hoveredVibBtn == 12 ? juce::Colour(0xfff28c3f) : juce::Colour(0xffe67e32));
+    g.fillRoundedRectangle(bApply, 4.0f);
+    g.setColour(juce::Colour(0xff14161c));
+    g.setFont(juce::Font(11.5f, juce::Font::bold));
+    g.drawText(juce::String::fromUTF8("\u00c1p d\u1ee5ng"), bApply.toNearestInt(), juce::Justification::centred);
 }
 
 // ============================================================================
@@ -1249,10 +1796,10 @@ juce::Rectangle<float> ToneBlobAudioProcessorEditor::getVoviousOverlayRect(const
     const float laneH = plot.getHeight() / std::max(1.0f, viewMaxMidi - viewMinMidi);
     const float x1 = timeToScreenX(static_cast<double>(b.startSample) / sr, plot);
     const float x2 = timeToScreenX(static_cast<double>(b.endSample) / sr, plot);
-    const float bw = std::max(44.0f, x2 - x1 + 6.0f);
+    const float bw = std::max(64.0f, x2 - x1 + 8.0f);
     const float cx = 0.5f * (x1 + x2);
     const float cy = midiToScreenY(b.targetMidi, plot);
-    const float bh = std::clamp(laneH * 1.48f, 26.0f, 44.0f);
+    const float bh = std::clamp(laneH * 1.62f, 34.0f, 52.0f);
     return { cx - bw * 0.5f, cy - bh * 0.5f, bw, bh };
 }
 
@@ -1260,39 +1807,40 @@ ToneBlobAudioProcessorEditor::VoviousHandle ToneBlobAudioProcessorEditor::hitTes
     juce::Point<float> pt, const toneblob::NoteBlob& b, double sr,
     const juce::Rectangle<float>& plot, bool& outInsideZone) const noexcept {
     const auto r = getVoviousOverlayRect(b, sr, plot);
-    const juce::Rectangle<float> stickyZone(r.getX() - 10.0f, r.getY() - 10.0f, r.getWidth() + 20.0f, r.getHeight() + 38.0f);
+    const juce::Rectangle<float> stickyZone(r.getX() - 14.0f, r.getY() - 14.0f, r.getWidth() + 28.0f, r.getHeight() + 44.0f);
     outInsideZone = stickyZone.contains(pt);
     if (!outInsideZone) return VoviousHandle::None;
 
     const float cx = r.getCentreX();
     const float cy = r.getCentreY();
-    const float sideInset = std::min(16.0f, r.getWidth() * 0.24f);
+    const float sideInset = std::min(18.0f, r.getWidth() * 0.20f);
     const float barX[3] = { r.getX() + sideInset, cx, r.getRight() - sideInset };
+    const float halfHoriz = std::min(16.0f, (barX[1] - barX[0]) * 0.44f);
 
-    // Two circular buttons directly beneath the bottom frame edge (exact Vovious layout)
-    const float btnY = r.getBottom() + 13.0f;
-    const float btnR = 10.5f;
-    if (pt.getDistanceFrom({ cx - 12.0f, btnY }) <= btnR) return VoviousHandle::BtnAudition;
-    if (pt.getDistanceFrom({ cx + 12.0f, btnY }) <= btnR) return VoviousHandle::BtnReset;
+    // Two cleanly separated circular buttons beneath the bottom edge (centers 32px apart!)
+    const float btnY = r.getBottom() + 16.0f;
+    const float btnR = 12.5f;
+    if (pt.getDistanceFrom({ cx - 16.0f, btnY }) <= btnR) return VoviousHandle::BtnAudition;
+    if (pt.getDistanceFrom({ cx + 16.0f, btnY }) <= btnR) return VoviousHandle::BtnReset;
 
-    // Top 3 horizontal handle bars
-    if (std::abs(pt.y - r.getY()) <= 7.0f) {
-        if (std::abs(pt.x - barX[0]) <= 9.0f) return VoviousHandle::DriftTopL;
-        if (std::abs(pt.x - barX[1]) <= 9.0f) return VoviousHandle::GainTopC;
-        if (std::abs(pt.x - barX[2]) <= 9.0f) return VoviousHandle::FormantTopR;
+    // Top 3 horizontal handle bars (generous non-overlapping hit zones)
+    if (std::abs(pt.y - r.getY()) <= 11.0f) {
+        if (std::abs(pt.x - barX[0]) <= halfHoriz) return VoviousHandle::DriftTopL;
+        if (std::abs(pt.x - barX[1]) <= halfHoriz) return VoviousHandle::GainTopC;
+        if (std::abs(pt.x - barX[2]) <= halfHoriz) return VoviousHandle::FormantTopR;
     }
 
     // Bottom 3 handles (left bar, center dot, right bar)
-    if (std::abs(pt.y - r.getBottom()) <= 7.0f) {
-        if (std::abs(pt.x - barX[0]) <= 9.0f) return VoviousHandle::SmoothBotL;
-        if (std::abs(pt.x - barX[1]) <= 8.0f) return VoviousHandle::ModBotC;
-        if (std::abs(pt.x - barX[2]) <= 9.0f) return VoviousHandle::FadeBotR;
+    if (std::abs(pt.y - r.getBottom()) <= 11.0f) {
+        if (std::abs(pt.x - barX[0]) <= halfHoriz) return VoviousHandle::SmoothBotL;
+        if (std::abs(pt.x - barX[1]) <= halfHoriz) return VoviousHandle::ModBotC;
+        if (std::abs(pt.x - barX[2]) <= halfHoriz) return VoviousHandle::FadeBotR;
     }
 
     // Side vertical trim bars
-    if (std::abs(pt.y - cy) <= r.getHeight() * 0.42f) {
-        if (std::abs(pt.x - r.getX()) <= 7.5f) return VoviousHandle::TrimL;
-        if (std::abs(pt.x - r.getRight()) <= 7.5f) return VoviousHandle::TrimR;
+    if (std::abs(pt.y - cy) <= r.getHeight() * 0.46f) {
+        if (std::abs(pt.x - r.getX()) <= 10.0f) return VoviousHandle::TrimL;
+        if (std::abs(pt.x - r.getRight()) <= 10.0f) return VoviousHandle::TrimR;
     }
 
     return VoviousHandle::None;
@@ -1303,12 +1851,12 @@ void ToneBlobAudioProcessorEditor::paintVoviousOverlay(juce::Graphics& g, const 
     const auto r = getVoviousOverlayRect(b, sr, plot);
     const float cx = r.getCentreX();
     const float cy = r.getCentreY();
-    const float sideInset = std::min(16.0f, r.getWidth() * 0.24f);
-    const float corner = 5.0f;
+    const float sideInset = std::min(18.0f, r.getWidth() * 0.20f);
+    const float corner = 4.5f;
     const bool isClassic = !darkMode;
 
-    const juce::Colour frameBg = isClassic ? juce::Colour(0x99262930) : juce::Colour(0xbb14161b);
-    const juce::Colour frameOuter = isClassic ? juce::Colour(0xe61c1f26) : juce::Colour(0xd9000000);
+    const juce::Colour frameBg = isClassic ? juce::Colour(0xc8242830) : juce::Colour(0xd414161b);
+    const juce::Colour frameOuter = isClassic ? juce::Colour(0xe61c1f26) : juce::Colour(0xe0000000);
     const juce::Colour frameInner = juce::Colour(0xf2ffffff);
     const juce::Colour activeCol(0xffe67e32);
 
@@ -1318,120 +1866,161 @@ void ToneBlobAudioProcessorEditor::paintVoviousOverlay(juce::Graphics& g, const 
         return frameInner;
     };
 
-    // Subtle dark backing border behind brackets so white handles read crisply on light AND dark canvases
-    const float bracketL = std::min(11.0f, r.getWidth() * 0.16f);
+    // Crisp compact L-corner brackets
+    const float bracketL = std::min(10.0f, r.getWidth() * 0.14f);
     juce::Path corners;
-    // Top-left L bracket
-    corners.startNewSubPath(r.getX(), r.getY() + corner + 4.0f);
+    corners.startNewSubPath(r.getX(), r.getY() + corner + 3.5f);
     corners.lineTo(r.getX(), r.getY() + corner);
     corners.quadraticTo(r.getX(), r.getY(), r.getX() + corner, r.getY());
     corners.lineTo(r.getX() + bracketL, r.getY());
-    // Top-right L bracket
     corners.startNewSubPath(r.getRight() - bracketL, r.getY());
     corners.lineTo(r.getRight() - corner, r.getY());
     corners.quadraticTo(r.getRight(), r.getY(), r.getRight(), r.getY() + corner);
-    corners.lineTo(r.getRight(), r.getY() + corner + 4.0f);
-    // Bottom-right L bracket
-    corners.startNewSubPath(r.getRight(), r.getBottom() - corner - 4.0f);
+    corners.lineTo(r.getRight(), r.getY() + corner + 3.5f);
+    corners.startNewSubPath(r.getRight(), r.getBottom() - corner - 3.5f);
     corners.lineTo(r.getRight(), r.getBottom() - corner);
     corners.quadraticTo(r.getRight(), r.getBottom(), r.getRight() - corner, r.getBottom());
     corners.lineTo(r.getRight() - bracketL, r.getBottom());
-    // Bottom-left L bracket
     corners.startNewSubPath(r.getX() + bracketL, r.getBottom());
     corners.lineTo(r.getX() + corner, r.getBottom());
     corners.quadraticTo(r.getX(), r.getBottom(), r.getX(), r.getBottom() - corner);
-    corners.lineTo(r.getX(), r.getBottom() - corner - 4.0f);
+    corners.lineTo(r.getX(), r.getBottom() - corner - 3.5f);
 
     g.setColour(frameOuter);
-    g.strokePath(corners, juce::PathStrokeType(3.1f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+    g.strokePath(corners, juce::PathStrokeType(2.6f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
     g.setColour(frameInner);
-    g.strokePath(corners, juce::PathStrokeType(1.35f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+    g.strokePath(corners, juce::PathStrokeType(1.2f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
 
-    // Top 3 horizontal pill bar handles: Drift | Gain | Formant
-    const float barW = std::min(12.0f, std::max(7.0f, r.getWidth() * 0.14f));
-    const float barH = 3.2f;
+    // Compact slim pill bar handles (Drift | Gain | Formant)
+    const float barW = 10.0f;
+    const float barH = 2.8f;
     const float barX[3] = { r.getX() + sideInset, cx, r.getRight() - sideInset };
     const VoviousHandle topHandles[3] = { VoviousHandle::DriftTopL, VoviousHandle::GainTopC, VoviousHandle::FormantTopR };
     for (int i = 0; i < 3; ++i) {
-        const juce::Rectangle<float> hr(barX[i] - barW * 0.5f, r.getY() - barH * 0.5f, barW, barH);
+        const bool isH = (hoveredVoviousHandle == topHandles[i] || activeVoviousHandle == topHandles[i]);
+        const float w = isH ? barW + 2.5f : barW;
+        const float h = isH ? barH + 1.0f : barH;
+        const juce::Rectangle<float> hr(barX[i] - w * 0.5f, r.getY() - h * 0.5f, w, h);
         g.setColour(frameOuter);
-        g.fillRoundedRectangle(hr.expanded(1.1f), 2.2f);
+        g.fillRoundedRectangle(hr.expanded(1.0f), 2.0f);
         g.setColour(handleCol(topHandles[i]));
-        g.fillRoundedRectangle(hr, 1.6f);
+        g.fillRoundedRectangle(hr, 1.5f);
     }
 
-    // Bottom handles: Smooth (left bar) | Mod/Vibrato (center dot) | Fade (right bar)
+    // Bottom handles: Smooth (left bar) | Mod (center dot) | Fade (right bar)
     {
-        const juce::Rectangle<float> hl(barX[0] - barW * 0.5f, r.getBottom() - barH * 0.5f, barW, barH);
+        const bool isSL = (hoveredVoviousHandle == VoviousHandle::SmoothBotL || activeVoviousHandle == VoviousHandle::SmoothBotL);
+        const float lw = isSL ? barW + 2.5f : barW;
+        const float lh = isSL ? barH + 1.0f : barH;
+        const juce::Rectangle<float> hl(barX[0] - lw * 0.5f, r.getBottom() - lh * 0.5f, lw, lh);
         g.setColour(frameOuter);
-        g.fillRoundedRectangle(hl.expanded(1.1f), 2.2f);
+        g.fillRoundedRectangle(hl.expanded(1.0f), 2.0f);
         g.setColour(handleCol(VoviousHandle::SmoothBotL));
-        g.fillRoundedRectangle(hl, 1.6f);
+        g.fillRoundedRectangle(hl, 1.5f);
 
-        const float dotR = (activeVoviousHandle == VoviousHandle::ModBotC || hoveredVoviousHandle == VoviousHandle::ModBotC) ? 4.2f : 3.2f;
+        const bool isMC = (activeVoviousHandle == VoviousHandle::ModBotC || hoveredVoviousHandle == VoviousHandle::ModBotC);
+        const float dotR = isMC ? 3.8f : 2.8f;
         g.setColour(frameOuter);
-        g.fillEllipse(cx - dotR - 1.2f, r.getBottom() - dotR - 1.2f, (dotR + 1.2f) * 2.0f, (dotR + 1.2f) * 2.0f);
+        g.fillEllipse(cx - dotR - 1.1f, r.getBottom() - dotR - 1.1f, (dotR + 1.1f) * 2.0f, (dotR + 1.1f) * 2.0f);
         g.setColour(handleCol(VoviousHandle::ModBotC));
         g.fillEllipse(cx - dotR, r.getBottom() - dotR, dotR * 2.0f, dotR * 2.0f);
 
-        const juce::Rectangle<float> hrt(barX[2] - barW * 0.5f, r.getBottom() - barH * 0.5f, barW, barH);
+        const bool isFR = (hoveredVoviousHandle == VoviousHandle::FadeBotR || activeVoviousHandle == VoviousHandle::FadeBotR);
+        const float rw = isFR ? barW + 2.5f : barW;
+        const float rh = isFR ? barH + 1.0f : barH;
+        const juce::Rectangle<float> hrt(barX[2] - rw * 0.5f, r.getBottom() - rh * 0.5f, rw, rh);
         g.setColour(frameOuter);
-        g.fillRoundedRectangle(hrt.expanded(1.1f), 2.2f);
+        g.fillRoundedRectangle(hrt.expanded(1.0f), 2.0f);
         g.setColour(handleCol(VoviousHandle::FadeBotR));
-        g.fillRoundedRectangle(hrt, 1.6f);
+        g.fillRoundedRectangle(hrt, 1.5f);
     }
 
     // Side vertical trim bars
-    const float vBarH = std::min(14.0f, r.getHeight() * 0.42f);
-    const juce::Rectangle<float> trimLRect(r.getX() - 1.6f, cy - vBarH * 0.5f, 3.2f, vBarH);
-    const juce::Rectangle<float> trimRRect(r.getRight() - 1.6f, cy - vBarH * 0.5f, 3.2f, vBarH);
+    const float vBarH = std::min(13.0f, r.getHeight() * 0.38f);
+    const bool isTL = (hoveredVoviousHandle == VoviousHandle::TrimL || activeVoviousHandle == VoviousHandle::TrimL);
+    const bool isTR = (hoveredVoviousHandle == VoviousHandle::TrimR || activeVoviousHandle == VoviousHandle::TrimR);
+    const juce::Rectangle<float> trimLRect(r.getX() - (isTL ? 1.9f : 1.4f), cy - vBarH * 0.5f, isTL ? 3.8f : 2.8f, vBarH);
+    const juce::Rectangle<float> trimRRect(r.getRight() - (isTR ? 1.9f : 1.4f), cy - vBarH * 0.5f, isTR ? 3.8f : 2.8f, vBarH);
     g.setColour(frameOuter);
-    g.fillRoundedRectangle(trimLRect.expanded(1.0f), 2.0f);
-    g.fillRoundedRectangle(trimRRect.expanded(1.0f), 2.0f);
+    g.fillRoundedRectangle(trimLRect.expanded(1.0f), 1.8f);
+    g.fillRoundedRectangle(trimRRect.expanded(1.0f), 1.8f);
     g.setColour(handleCol(VoviousHandle::TrimL));
-    g.fillRoundedRectangle(trimLRect, 1.5f);
+    g.fillRoundedRectangle(trimLRect, 1.4f);
     g.setColour(handleCol(VoviousHandle::TrimR));
-    g.fillRoundedRectangle(trimRRect, 1.5f);
+    g.fillRoundedRectangle(trimRRect, 1.4f);
 
-    // Two tiny circular action buttons right below the note box (Audition headphones + Reset arrow)
-    const float btnY = r.getBottom() + 13.0f;
-    const float btnD = 18.0f;
-    const juce::Rectangle<float> btnAudRect(cx - 12.0f - btnD * 0.5f, btnY - btnD * 0.5f, btnD, btnD);
-    const juce::Rectangle<float> btnRstRect(cx + 12.0f - btnD * 0.5f, btnY - btnD * 0.5f, btnD, btnD);
+    // Compact well-separated circular action buttons (centers 32px apart so impossible to mis-click!)
+    const float btnY = r.getBottom() + 16.0f;
+    const float btnD = 17.5f;
+    const juce::Rectangle<float> btnAudRect(cx - 16.0f - btnD * 0.5f, btnY - btnD * 0.5f, btnD, btnD);
+    const juce::Rectangle<float> btnRstRect(cx + 16.0f - btnD * 0.5f, btnY - btnD * 0.5f, btnD, btnD);
 
     auto drawMiniBtn = [&](const juce::Rectangle<float>& br, VoviousHandle h) {
         const bool isHov = (hoveredVoviousHandle == h);
         g.setColour(isHov ? activeCol : frameBg);
         g.fillEllipse(br);
-        g.setColour(isHov ? juce::Colours::white : juce::Colour(0xd0ffffff));
-        g.drawEllipse(br, isHov ? 1.35f : 1.0f);
+        g.setColour(isHov ? juce::Colours::white : juce::Colour(0xd9ffffff));
+        g.drawEllipse(br, isHov ? 1.35f : 0.95f);
     };
     drawMiniBtn(btnAudRect, VoviousHandle::BtnAudition);
     drawMiniBtn(btnRstRect, VoviousHandle::BtnReset);
 
-    // Headphones icon inside left button
+    // Sharp compact Headphones icon inside left button
     {
         const float hx = btnAudRect.getCentreX();
         const float hy = btnAudRect.getCentreY();
         juce::Path hp;
-        hp.addCentredArc(hx, hy + 0.5f, 4.3f, 4.3f, 0.0f, -kPi * 0.92f, kPi * 0.92f, true);
+        hp.addCentredArc(hx, hy + 0.4f, 3.8f, 3.8f, 0.0f, -kPi * 0.9f, kPi * 0.9f, true);
         g.setColour(juce::Colours::white);
-        g.strokePath(hp, juce::PathStrokeType(1.3f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
-        g.fillRoundedRectangle(hx - 5.1f, hy + 0.2f, 2.4f, 4.1f, 0.9f);
-        g.fillRoundedRectangle(hx + 2.7f, hy + 0.2f, 2.4f, 4.1f, 0.9f);
+        g.strokePath(hp, juce::PathStrokeType(1.2f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+        g.fillRoundedRectangle(hx - 4.4f, hy + 0.2f, 2.0f, 3.5f, 0.7f);
+        g.fillRoundedRectangle(hx + 2.4f, hy + 0.2f, 2.0f, 3.5f, 0.7f);
     }
 
-    // Circular reset arrow icon inside right button
+    // Sharp compact Reset arrow icon inside right button
     {
         const float rx = btnRstRect.getCentreX();
         const float ry = btnRstRect.getCentreY();
         juce::Path rp;
-        rp.addCentredArc(rx, ry, 4.0f, 4.0f, 0.0f, 0.3f, kPi * 1.85f, true);
+        rp.addCentredArc(rx, ry, 3.6f, 3.6f, 0.0f, 0.35f, kPi * 1.85f, true);
         g.setColour(juce::Colours::white);
-        g.strokePath(rp, juce::PathStrokeType(1.3f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+        g.strokePath(rp, juce::PathStrokeType(1.2f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
         juce::Path arrow;
-        arrow.addTriangle(rx + 2.2f, ry - 4.8f, rx + 5.1f, ry - 1.5f, rx + 1.0f, ry - 1.3f);
+        arrow.addTriangle(rx + 2.0f, ry - 4.2f, rx + 4.6f, ry - 1.3f, rx + 0.9f, ry - 1.2f);
         g.fillPath(arrow);
+    }
+
+    // Subtle compact floating pill label identifying the hovered handle so user never mis-clicks
+    if (activeVoviousHandle == VoviousHandle::None && hoveredVoviousHandle != VoviousHandle::None) {
+        juce::String lbl;
+        float lx = cx;
+        float ly = r.getY() - 18.0f;
+        switch (hoveredVoviousHandle) {
+            case VoviousHandle::DriftTopL:   lbl = "Drift";   lx = barX[0]; ly = r.getY() - 16.0f; break;
+            case VoviousHandle::GainTopC:    lbl = "Gain";    lx = barX[1]; ly = r.getY() - 16.0f; break;
+            case VoviousHandle::FormantTopR: lbl = "Formant"; lx = barX[2]; ly = r.getY() - 16.0f; break;
+            case VoviousHandle::SmoothBotL:  lbl = "Smooth";  lx = barX[0]; ly = r.getBottom() + 14.0f; break;
+            case VoviousHandle::ModBotC:     lbl = "Mod";     lx = barX[1]; ly = r.getBottom() + 34.0f; break;
+            case VoviousHandle::FadeBotR:    lbl = "Fade";    lx = barX[2]; ly = r.getBottom() + 14.0f; break;
+            case VoviousHandle::TrimL:       lbl = "Trim";    lx = r.getX() - 22.0f; ly = cy; break;
+            case VoviousHandle::TrimR:       lbl = "Trim";    lx = r.getRight() + 22.0f; ly = cy; break;
+            case VoviousHandle::BtnAudition: lbl = "Listen";  lx = cx - 16.0f; ly = btnY + 18.0f; break;
+            case VoviousHandle::BtnReset:    lbl = "Reset";   lx = cx + 16.0f; ly = btnY + 18.0f; break;
+            default: break;
+        }
+        if (lbl.isNotEmpty()) {
+            g.setFont(juce::Font(9.5f, juce::Font::bold));
+            const float tw = g.getCurrentFont().getStringWidthFloat(lbl) + 10.0f;
+            const juce::Rectangle<float> tr(std::clamp(lx - tw * 0.5f, plot.getX() + 2.0f, plot.getRight() - tw - 2.0f),
+                                            std::clamp(ly - 8.0f, plot.getY() + 2.0f, plot.getBottom() - 18.0f),
+                                            tw, 15.0f);
+            g.setColour(juce::Colour(0xe6181a1f));
+            g.fillRoundedRectangle(tr, 3.0f);
+            g.setColour(juce::Colour(0xb0e67e32));
+            g.drawRoundedRectangle(tr, 3.0f, 0.8f);
+            g.setColour(juce::Colours::white);
+            g.drawText(lbl, tr.toNearestInt(), juce::Justification::centred);
+        }
     }
 }
 
@@ -1537,7 +2126,7 @@ void ToneBlobAudioProcessorEditor::paint(juce::Graphics& g) {
     g.drawText("studio", getWidth() - 90, 0, 42, static_cast<int>(kMenuBarH), juce::Justification::centredLeft);
     g.setColour(isClassic ? juce::Colour(0xff727885) : juce::Colour(0xff6b7280));
     g.setFont(juce::Font(9.5f, juce::Font::plain));
-    g.drawText("v1.2.1", getWidth() - 48, 0, 40, static_cast<int>(kMenuBarH), juce::Justification::centredRight);
+    g.drawText("v1.2.3", getWidth() - 48, 0, 40, static_cast<int>(kMenuBarH), juce::Justification::centredRight);
 
     // 2. Main Toolbar (42px)
     g.setColour(isClassic ? juce::Colour(0xffd0d2d7) : juce::Colour(0xff1a1c21));
@@ -1577,27 +2166,63 @@ void ToneBlobAudioProcessorEditor::paint(juce::Graphics& g) {
 
         const auto pr = getPlayToggleRect();
         if (pr.getRight() < modeStripX - 4.0f || (!showModeStrip && pr.getRight() < toolStripX - 4.0f)) {
-            const bool isPreviewPlaying = (src != nullptr && src->auditionActiveFlag.load(std::memory_order_relaxed)
-                && src->auditionMode.load(std::memory_order_relaxed) == 2);
-            g.setColour(isPreviewPlaying
+            g.setColour(editorIsPlaying
                 ? juce::Colour(0xffe67e32)
                 : (isClassic ? juce::Colour(0xffdcdee2) : juce::Colour(0xff20232a)));
             g.fillRoundedRectangle(pr, 2.0f);
-            g.setColour(isPreviewPlaying
+            g.setColour(editorIsPlaying
                 ? juce::Colour(0xffa94e16)
                 : (isClassic ? juce::Colour(0xff9fa3ab) : juce::Colour(0xff2f3440)));
             g.drawRoundedRectangle(pr, 2.0f, 1.0f);
-            g.setColour(isPreviewPlaying
+            g.setColour(editorIsPlaying
                 ? juce::Colours::white
                 : (isClassic ? juce::Colour(0xff22252b) : juce::Colour(0xffcfd4de)));
             const float pcx = pr.getCentreX();
             const float pcy = pr.getCentreY();
-            if (isPreviewPlaying) {
+            if (editorIsPlaying) {
                 g.fillRect(pcx - 4.0f, pcy - 4.0f, 8.0f, 8.0f);
             } else {
                 juce::Path tri;
                 tri.addTriangle(pcx - 3.5f, pcy - 5.0f, pcx + 5.0f, pcy, pcx - 3.5f, pcy + 5.0f);
                 g.fillPath(tri);
+            }
+        }
+
+        // Note Audition On/Off Speaker toggle button
+        const auto ar = getAuditionToggleRect();
+        if (ar.getRight() < modeStripX - 4.0f || (!showModeStrip && ar.getRight() < toolStripX - 4.0f)) {
+            g.setColour(noteAuditionEnabled
+                ? (isClassic ? juce::Colour(0xfffdebd8) : juce::Colour(0xff382515))
+                : (isClassic ? juce::Colour(0xffdcdee2) : juce::Colour(0xff20232a)));
+            g.fillRoundedRectangle(ar, 2.0f);
+            g.setColour(noteAuditionEnabled
+                ? juce::Colour(0xffd9772c)
+                : (isClassic ? juce::Colour(0xff9fa3ab) : juce::Colour(0xff2f3440)));
+            g.drawRoundedRectangle(ar, 2.0f, 1.0f);
+            const juce::Colour sc = noteAuditionEnabled
+                ? (isClassic ? juce::Colour(0xffb54f12) : juce::Colour(0xfff5a05a))
+                : (isClassic ? juce::Colour(0xff6b7280) : juce::Colour(0xff7f8796));
+            g.setColour(sc);
+            const float scx = ar.getCentreX();
+            const float scy = ar.getCentreY();
+            juce::Path spk;
+            spk.startNewSubPath(scx - 5.5f, scy - 2.2f);
+            spk.lineTo(scx - 3.0f, scy - 2.2f);
+            spk.lineTo(scx - 0.2f, scy - 4.8f);
+            spk.lineTo(scx - 0.2f, scy + 4.8f);
+            spk.lineTo(scx - 3.0f, scy + 2.2f);
+            spk.lineTo(scx - 5.5f, scy + 2.2f);
+            spk.closeSubPath();
+            g.fillPath(spk);
+            if (noteAuditionEnabled) {
+                juce::Path w1, w2;
+                w1.addCentredArc(scx + 0.6f, scy, 2.6f, 2.6f, 0.0f, -0.85f, 0.85f, true);
+                w2.addCentredArc(scx + 0.6f, scy, 5.1f, 5.1f, 0.0f, -0.85f, 0.85f, true);
+                g.strokePath(w1, juce::PathStrokeType(1.25f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+                g.strokePath(w2, juce::PathStrokeType(1.25f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+            } else {
+                g.drawLine(scx + 1.8f, scy - 2.8f, scx + 6.0f, scy + 2.8f, 1.3f);
+                g.drawLine(scx + 6.0f, scy - 2.8f, scx + 1.8f, scy + 2.8f, 1.3f);
             }
         }
     }
@@ -2329,26 +2954,33 @@ void ToneBlobAudioProcessorEditor::paint(juce::Graphics& g) {
         // 6D. Vovious-style White Custom Curve & Hollow Circle Nodes (○)
         for (size_t i = 0; i < notes.size(); ++i) {
             const auto& b = notes[i];
-            if (b.customCurve.size() < 2) continue;
+            const bool isDraftNote = (static_cast<int>(i) == draftCurveNoteIndex);
+            const auto& curvePts = isDraftNote ? draftCurveNodes : b.customCurve;
+            if (curvePts.size() < 2) continue;
             const float x1 = timeToScreenX(static_cast<double>(b.startSample) / sr, plot);
             const float x2 = timeToScreenX(static_cast<double>(b.endSample) / sr, plot);
             const float bw = std::max(10.0f, x2 - x1);
             juce::Path wp;
-            for (size_t k = 0; k < b.customCurve.size(); ++k) {
-                const float px = x1 + b.customCurve[k].t * bw;
-                const float py = midiToScreenY(b.targetMidi + b.customCurve[k].offset, plot);
+            for (size_t k = 0; k < curvePts.size(); ++k) {
+                const float px = x1 + curvePts[k].t * bw;
+                const float py = midiToScreenY(b.targetMidi + curvePts[k].offset, plot);
                 if (k == 0) wp.startNewSubPath(px, py); else wp.lineTo(px, py);
             }
             g.setColour(isClassic ? juce::Colour(0x8c1c0c18) : juce::Colour(0x8c000000));
-            g.strokePath(wp, juce::PathStrokeType(3.8f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+            g.strokePath(wp, juce::PathStrokeType(4.0f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
             g.setColour(juce::Colours::white);
-            g.strokePath(wp, juce::PathStrokeType(1.9f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
-            if (activeTool == ToolMode::Draw || selectedNoteIndices.count(static_cast<int>(i)) > 0) {
-                for (const auto& nd : b.customCurve) {
+            g.strokePath(wp, juce::PathStrokeType(2.0f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+            if (isDraftNote || activeTool == ToolMode::Draw || selectedNoteIndices.count(static_cast<int>(i)) > 0) {
+                for (size_t k = 0; k < curvePts.size(); ++k) {
+                    const auto& nd = curvePts[k];
                     const float px = x1 + nd.t * bw;
                     const float py = midiToScreenY(b.targetMidi + nd.offset, plot);
-                    g.setColour(juce::Colour(0x6e1e0a19)); g.fillEllipse(px - 4.8f, py - 4.8f, 9.6f, 9.6f);
-                    g.setColour(juce::Colours::white); g.drawEllipse(px - 4.8f, py - 4.8f, 9.6f, 9.6f, 1.65f);
+                    const bool isHov = (isDraftNote && (static_cast<int>(k) == hoveredCurveNodeIndex || static_cast<int>(k) == dragCurveNodeIndex));
+                    const float rad = isHov ? 6.5f : 5.4f;
+                    g.setColour(isHov ? juce::Colour(0x8ce67e32) : juce::Colour(0x5c1e0a19));
+                    g.fillEllipse(px - rad, py - rad, rad * 2.0f, rad * 2.0f);
+                    g.setColour(isHov ? juce::Colour(0xffffd166) : juce::Colours::white);
+                    g.drawEllipse(px - rad, py - rad, rad * 2.0f, rad * 2.0f, isHov ? 2.2f : 1.75f);
                 }
             }
         }
@@ -2365,6 +2997,44 @@ void ToneBlobAudioProcessorEditor::paint(juce::Graphics& g) {
             g.strokePath(wp, juce::PathStrokeType(4.2f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
             g.setColour(juce::Colours::white);
             g.strokePath(wp, juce::PathStrokeType(2.2f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+        }
+
+        // Floating Vovious [ ✕ | ✓ ] confirm / cancel pill bar above draft curve
+        if (draftCurveNoteIndex >= 0 && static_cast<size_t>(draftCurveNoteIndex) < notes.size()) {
+            const auto bar = getDraftBarBounds(notes[static_cast<size_t>(draftCurveNoteIndex)], sr, plot);
+            const juce::Rectangle<float> btnX(bar.getX(), bar.getY(), bar.getWidth() * 0.5f, bar.getHeight());
+            const juce::Rectangle<float> btnOk(bar.getX() + bar.getWidth() * 0.5f, bar.getY(), bar.getWidth() * 0.5f, bar.getHeight());
+
+            g.setColour(juce::Colour(0x55000000));
+            g.fillRoundedRectangle(bar.translated(0.0f, 2.0f), 5.0f);
+            g.setColour(juce::Colour(0xff3a3c42));
+            g.fillRoundedRectangle(bar, 5.0f);
+
+            if (hoveredDraftBtn == 1) {
+                g.setColour(juce::Colour(0xffb91c1c));
+                g.fillRoundedRectangle(btnX.reduced(1.5f), 3.5f);
+            } else if (hoveredDraftBtn == 2) {
+                g.setColour(juce::Colour(0xff1f9d55));
+                g.fillRoundedRectangle(btnOk.reduced(1.5f), 3.5f);
+            }
+
+            g.setColour(juce::Colour(0xff23252c));
+            g.drawRoundedRectangle(bar, 5.0f, 1.0f);
+            g.drawVerticalLine(static_cast<int>(bar.getCentreX()), bar.getY() + 3.0f, bar.getBottom() - 3.0f);
+
+            // Crisp vector ✕
+            g.setColour(juce::Colours::white);
+            const float xcx = btnX.getCentreX(), xcy = btnX.getCentreY();
+            g.drawLine(xcx - 4.0f, xcy - 4.0f, xcx + 4.0f, xcy + 4.0f, 1.9f);
+            g.drawLine(xcx + 4.0f, xcy - 4.0f, xcx - 4.0f, xcy + 4.0f, 1.9f);
+
+            // Crisp vector ✓
+            juce::Path chk;
+            const float ocx = btnOk.getCentreX(), ocy = btnOk.getCentreY();
+            chk.startNewSubPath(ocx - 4.5f, ocy + 0.3f);
+            chk.lineTo(ocx - 1.2f, ocy + 3.8f);
+            chk.lineTo(ocx + 4.8f, ocy - 3.6f);
+            g.strokePath(chk, juce::PathStrokeType(2.0f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
         }
 
         // Split (Cut) tool crisp vertical cut guide line extending above & below semitone box
@@ -2384,11 +3054,10 @@ void ToneBlobAudioProcessorEditor::paint(juce::Graphics& g) {
             g.fillPath(marker);
         }
 
-        // Vovious-style On-Note Hover Tool Overlay (hidden during Draw/Split/Pan/Zoom so brush always draws cleanly)
+        // Vovious-style On-Note Hover Tool Overlay (ONLY when activeTool == ToolMode::Main)
         const int vovIdx = (activeVoviousHandle != VoviousHandle::None && dragNoteIndex >= 0)
             ? dragNoteIndex : voviousNoteIndex;
-        if (!paletteOpen && activeTool != ToolMode::Split && activeTool != ToolMode::Draw
-            && activeTool != ToolMode::Pan && activeTool != ToolMode::Zoom
+        if (!paletteOpen && !vibPanelOpen && activeTool == ToolMode::Main
             && dragKind != DragKind::Marquee && dragKind != DragKind::DrawCurve && dragKind != DragKind::Pan
             && vovIdx >= 0 && static_cast<size_t>(vovIdx) < notes.size()) {
             paintVoviousOverlay(g, notes[static_cast<size_t>(vovIdx)], sr, plot);
@@ -2417,11 +3086,20 @@ void ToneBlobAudioProcessorEditor::paint(juce::Graphics& g) {
             g.drawEllipse(dragStartX - 3.2f, dragStartY - 3.2f, 6.4f, 6.4f, 1.2f);
         }
 
-        // Live playhead cursor (prefers active in-editor preview, else Cubase host playhead)
-        const int64_t prevPh = src->previewPlayheadSample.load(std::memory_order_relaxed);
-        const int64_t phSample = prevPh >= 0 ? prevPh : src->lastPlayheadSample.load(std::memory_order_relaxed);
-        if (phSample >= 0) {
-            const float phX = timeToScreenX(static_cast<double>(phSample) / sr, plot);
+        // Subtle dashed host playhead reference line (never hijacks our independent Melodyne playbar!)
+        const int64_t hostPh = src->lastPlayheadSample.load(std::memory_order_relaxed);
+        if (hostPh >= 0 && std::abs(hostPh - editorPlayheadSample) > static_cast<int64_t>(sr * 0.02)) {
+            const float hx = timeToScreenX(static_cast<double>(hostPh) / sr, plot);
+            if (hx >= plot.getX() && hx <= plot.getRight()) {
+                const float dash[2] = { 3.0f, 3.0f };
+                g.setColour(isClassic ? juce::Colour(0x454f5666) : juce::Colour(0x4094a3b8));
+                g.drawDashedLine(juce::Line<float>(hx, plot.getY(), hx, plot.getBottom()), dash, 2, 1.0f);
+            }
+        }
+
+        // Independent Melodyne-style orange playbar (completely decoupled from Cubase transport!)
+        if (editorPlayheadSample >= 0) {
+            const float phX = timeToScreenX(static_cast<double>(editorPlayheadSample) / sr, plot);
             if (phX >= plot.getX() && phX <= plot.getRight()) {
                 g.setColour(juce::Colour(0xffe67e32));
                 g.drawLine(phX, plot.getY(), phX, plot.getBottom(), 1.6f);
@@ -2431,23 +3109,19 @@ void ToneBlobAudioProcessorEditor::paint(juce::Graphics& g) {
 
     g.restoreState(); // end plot clip
 
-    // Playhead pentagon cap inside timeline ruler
-    if (src != nullptr) {
-        const int64_t prevPh = src->previewPlayheadSample.load(std::memory_order_relaxed);
-        const int64_t phSample = prevPh >= 0 ? prevPh : src->lastPlayheadSample.load(std::memory_order_relaxed);
-        if (phSample >= 0) {
-            const float phX = timeToScreenX(static_cast<double>(phSample) / sr, plot);
-            if (phX >= plot.getX() - 6.0f && phX <= plot.getRight() + 6.0f) {
-                juce::Path cap;
-                cap.startNewSubPath(phX - 5.5f, kMenuBarH + kToolbarH + 4.0f);
-                cap.lineTo(phX + 5.5f, kMenuBarH + kToolbarH + 4.0f);
-                cap.lineTo(phX + 5.5f, kMenuBarH + kToolbarH + 12.0f);
-                cap.lineTo(phX, kMenuBarH + kToolbarH + 19.0f);
-                cap.lineTo(phX - 5.5f, kMenuBarH + kToolbarH + 12.0f);
-                cap.closeSubPath();
-                g.setColour(juce::Colour(0xffe67e32));
-                g.fillPath(cap);
-            }
+    // Independent Playbar pentagon cap inside timeline ruler
+    if (src != nullptr && editorPlayheadSample >= 0) {
+        const float phX = timeToScreenX(static_cast<double>(editorPlayheadSample) / sr, plot);
+        if (phX >= plot.getX() - 6.0f && phX <= plot.getRight() + 6.0f) {
+            juce::Path cap;
+            cap.startNewSubPath(phX - 5.5f, kMenuBarH + kToolbarH + 4.0f);
+            cap.lineTo(phX + 5.5f, kMenuBarH + kToolbarH + 4.0f);
+            cap.lineTo(phX + 5.5f, kMenuBarH + kToolbarH + 12.0f);
+            cap.lineTo(phX, kMenuBarH + kToolbarH + 19.0f);
+            cap.lineTo(phX - 5.5f, kMenuBarH + kToolbarH + 12.0f);
+            cap.closeSubPath();
+            g.setColour(juce::Colour(0xffe67e32));
+            g.fillPath(cap);
         }
     }
 
@@ -2540,6 +3214,15 @@ void ToneBlobAudioProcessorEditor::paint(juce::Graphics& g) {
         g.drawText(dragTooltipText, tr.toNearestInt(), juce::Justification::centred);
     }
 
+    // 6.5. Interactive Vibrato Editor Panel (matching web UI)
+    if (vibPanelOpen) {
+        int selCnt = static_cast<int>(selectedNoteIndices.size());
+        if (selCnt == 0) {
+            if (auto* vsrc = getPrimaryARASource()) selCnt = static_cast<int>(vsrc->detectedNotes.size());
+        }
+        paintVibratoPanel(g, selCnt);
+    }
+
     // 7. Right-click hold-drag-release Floating Tool Palette
     if (paletteOpen) paintFloatingPalette(g);
 }
@@ -2579,7 +3262,7 @@ void ToneBlobAudioProcessorEditor::resized() {
     const float readoutW = 126.0f;
     const float macroW = 4.0f * 28.0f - 2.0f; // 110px
 
-    const float leftEnd = (w >= 960) ? 276.0f : (w >= 900 ? 246.0f : 198.0f);
+    const float leftEnd = (w >= 990) ? 304.0f : (w >= 930 ? 274.0f : (w >= 870 ? 244.0f : 198.0f));
     const float avail = rightLimit - leftEnd;
 
     showModeStrip = (avail >= toolStripW + macroW + modeW + 24.0f);
@@ -2620,17 +3303,38 @@ void ToneBlobAudioProcessorEditor::resized() {
 // ============================================================================
 void ToneBlobAudioProcessorEditor::mouseMove(const juce::MouseEvent& e) {
     if (paletteOpen) return;
+    if (vibPanelOpen) {
+        const auto vp = getVibPanelBounds();
+        if (vp.contains(e.position)) {
+            int nextBtn = -1;
+            for (int i = 0; i < 5; ++i) if (getVibPresetRect(i).contains(e.position)) nextBtn = i;
+            for (int i = 0; i < 3; ++i) if (getVibFooterBtnRect(i).contains(e.position)) nextBtn = 10 + i;
+            bool onSlider = false;
+            for (int i = 0; i < 6; ++i) if (getVibSliderRect(i).expanded(2.0f, 5.0f).contains(e.position)) onSlider = true;
+            setMouseCursor(onSlider ? juce::MouseCursor::LeftRightResizeCursor
+                                    : (nextBtn >= 0 ? juce::MouseCursor::PointingHandCursor : juce::MouseCursor::NormalCursor));
+            if (nextBtn != hoveredVibBtn) { hoveredVibBtn = nextBtn; repaint(); }
+            return;
+        } else if (hoveredVibBtn != -1) {
+            hoveredVibBtn = -1;
+            repaint();
+        }
+    }
+
     auto* src = getPrimaryARASource();
     const auto plot = getEditorPlotBounds();
     if (!src || !plot.contains(e.position)) {
         const bool hadHover = (hoveredNoteIndex != -1 || voviousNoteIndex != -1
-            || hoveredVoviousHandle != VoviousHandle::None || hoveredTransitionIndex != -1 || hoverSplitNote != -1);
+            || hoveredVoviousHandle != VoviousHandle::None || hoveredTransitionIndex != -1
+            || hoverSplitNote != -1 || hoveredCurveNodeIndex != -1 || hoveredDraftBtn != 0);
         hoveredNoteIndex = -1;
         voviousNoteIndex = -1;
         hoveredVoviousHandle = VoviousHandle::None;
         hoveredTransitionIndex = -1;
         hoverSplitNote = -1;
         hoverSplitX = -1.0f;
+        hoveredCurveNodeIndex = -1;
+        hoveredDraftBtn = 0;
         if (getBlobSliderRect().contains(e.position))
             setMouseCursor(juce::MouseCursor::UpDownResizeCursor);
         else if (getCornerZoomRect().contains(e.position))
@@ -2648,6 +3352,35 @@ void ToneBlobAudioProcessorEditor::mouseMove(const juce::MouseEvent& e) {
     const int prevTrans = hoveredTransitionIndex;
     const int prevSplitNote = hoverSplitNote;
     const float prevSplitX = hoverSplitX;
+    const int prevDraftBtn = hoveredDraftBtn;
+    const int prevCurveNode = hoveredCurveNodeIndex;
+
+    // Hover check on floating Vovious [ ✕ | ✓ ] bar & draft circle nodes
+    hoveredDraftBtn = 0;
+    hoveredCurveNodeIndex = -1;
+    if (draftCurveNoteIndex >= 0 && static_cast<size_t>(draftCurveNoteIndex) < src->detectedNotes.size()) {
+        const auto& db = src->detectedNotes[static_cast<size_t>(draftCurveNoteIndex)];
+        const auto bar = getDraftBarBounds(db, sr, plot);
+        if (bar.contains(e.position)) {
+            hoveredDraftBtn = (e.position.x < bar.getCentreX()) ? 1 : 2;
+            setMouseCursor(juce::MouseCursor::PointingHandCursor);
+            if (hoveredDraftBtn != prevDraftBtn || hoveredCurveNodeIndex != prevCurveNode) repaint();
+            return;
+        }
+        const float x1 = timeToScreenX(static_cast<double>(db.startSample) / sr, plot);
+        const float x2 = timeToScreenX(static_cast<double>(db.endSample) / sr, plot);
+        const float bw = std::max(10.0f, x2 - x1);
+        for (size_t k = 0; k < draftCurveNodes.size(); ++k) {
+            const float px = x1 + draftCurveNodes[k].t * bw;
+            const float py = midiToScreenY(db.targetMidi + draftCurveNodes[k].offset, plot);
+            if (e.position.getDistanceFrom({ px, py }) <= 9.0f) {
+                hoveredCurveNodeIndex = static_cast<int>(k);
+                setMouseCursor(juce::MouseCursor::DraggingHandCursor);
+                if (hoveredDraftBtn != prevDraftBtn || hoveredCurveNodeIndex != prevCurveNode) repaint();
+                return;
+            }
+        }
+    }
 
     hoverSplitNote = -1;
     hoverSplitX = -1.0f;
@@ -2657,11 +3390,10 @@ void ToneBlobAudioProcessorEditor::mouseMove(const juce::MouseEvent& e) {
         hoveredTransitionIndex = -1;
     }
 
-    // Sticky Vovious overlay check so user can move onto top/bottom handles & circular buttons without flicker
+    // Sticky Vovious overlay check — ONLY active in ToolMode::Main!
     VoviousHandle nextVovHandle = VoviousHandle::None;
     int nextVovNote = -1;
-    const bool allowVovious = (activeTool != ToolMode::Split && activeTool != ToolMode::Draw
-                               && activeTool != ToolMode::Pan && activeTool != ToolMode::Zoom);
+    const bool allowVovious = (activeTool == ToolMode::Main);
     if (allowVovious && voviousNoteIndex >= 0 && static_cast<size_t>(voviousNoteIndex) < src->detectedNotes.size()) {
         bool insideZone = false;
         nextVovHandle = hitTestVoviousHandle(e.position, src->detectedNotes[static_cast<size_t>(voviousNoteIndex)],
@@ -2708,6 +3440,7 @@ void ToneBlobAudioProcessorEditor::mouseMove(const juce::MouseEvent& e) {
 
     if (hoveredNoteIndex != prevHovNote || voviousNoteIndex != prevVovNote
         || hoveredVoviousHandle != prevVovHandle || hoveredTransitionIndex != prevTrans
+        || hoveredDraftBtn != prevDraftBtn || hoveredCurveNodeIndex != prevCurveNode
         || hoverSplitNote != prevSplitNote || (hoverSplitNote >= 0 && std::abs(hoverSplitX - prevSplitX) > 0.5f)) {
         repaint();
     }
@@ -2725,6 +3458,7 @@ void ToneBlobAudioProcessorEditor::mouseExit(const juce::MouseEvent&) {
 }
 
 void ToneBlobAudioProcessorEditor::mouseDown(const juce::MouseEvent& e) {
+    grabKeyboardFocus();
     if (e.mods.isRightButtonDown()) {
         paletteOpen = true;
         paletteDragged = false;
@@ -2735,6 +3469,50 @@ void ToneBlobAudioProcessorEditor::mouseDown(const juce::MouseEvent& e) {
         return;
     }
 
+    // Handle interactive Vibrato Editor Panel clicks/drags
+    if (vibPanelOpen) {
+        const auto vp = getVibPanelBounds();
+        if (vp.contains(e.position)) {
+            for (int i = 0; i < 5; ++i) {
+                if (getVibPresetRect(i).contains(e.position)) {
+                    if (i == 0) { vibDepthCents = 38.0f; vibOnsetPct = 42.0f; vibRateHz = 5.4f; vibNaturalPct = 78.0f; vibFadeInPct = 50.0f; vibTailDropCents = -6.0f; }
+                    else if (i == 1) { vibDepthCents = 54.0f; vibOnsetPct = 32.0f; vibRateHz = 5.1f; vibNaturalPct = 85.0f; vibFadeInPct = 62.0f; vibTailDropCents = -14.0f; }
+                    else if (i == 2) { vibDepthCents = 30.0f; vibOnsetPct = 48.0f; vibRateHz = 6.0f; vibNaturalPct = 55.0f; vibFadeInPct = 38.0f; vibTailDropCents = 0.0f; }
+                    else if (i == 3) { vibDepthCents = 68.0f; vibOnsetPct = 26.0f; vibRateHz = 6.4f; vibNaturalPct = 70.0f; vibFadeInPct = 35.0f; vibTailDropCents = -18.0f; }
+                    else if (i == 4) { vibDepthCents = 0.0f; vibOnsetPct = 40.0f; vibRateHz = 5.5f; vibNaturalPct = 50.0f; vibFadeInPct = 45.0f; vibTailDropCents = 0.0f; applyVibratoParamsToSelected(false); return; }
+                    repaint();
+                    return;
+                }
+            }
+            for (int i = 0; i < 6; ++i) {
+                const auto srRect = getVibSliderRect(i);
+                if (srRect.expanded(4.0f, 7.0f).contains(e.position)) {
+                    const float frac = std::clamp((e.position.x - (srRect.getX() + 5.0f)) / std::max(1.0f, srRect.getWidth() - 10.0f), 0.0f, 1.0f);
+                    if (i == 0) vibDepthCents = frac * 120.0f;
+                    else if (i == 1) vibOnsetPct = frac * 85.0f;
+                    else if (i == 2) vibRateHz = 2.5f + frac * 6.5f;
+                    else if (i == 3) vibNaturalPct = frac * 100.0f;
+                    else if (i == 4) vibFadeInPct = 10.0f + frac * 90.0f;
+                    else if (i == 5) vibTailDropCents = -45.0f + frac * 90.0f;
+                    activeVibSlider = i;
+                    dragKind = DragKind::VibSlider;
+                    repaint();
+                    return;
+                }
+            }
+            if (getVibFooterBtnRect(0).contains(e.position)) { bakeVibratoToVoviousDraw(); return; }
+            if (getVibFooterBtnRect(1).contains(e.position)) { vibPanelOpen = false; activeVibSlider = -1; repaint(); return; }
+            if (getVibFooterBtnRect(2).contains(e.position)) { applyVibratoParamsToSelected(vibDepthCents > 0.1f); vibPanelOpen = false; repaint(); return; }
+            return;
+        }
+        // Clicking outside panel closes it (unless clicking the vibrato macro button, which toggles below)
+        if (!getMacroBtnRect(3).contains(e.position)) {
+            vibPanelOpen = false;
+            activeVibSlider = -1;
+            repaint();
+        }
+    }
+
     // Track rail toggle
     if (getTrackToggleRect().contains(e.position)) {
         showTrackRail = !showTrackRail;
@@ -2743,28 +3521,39 @@ void ToneBlobAudioProcessorEditor::mouseDown(const juce::MouseEvent& e) {
         return;
     }
 
-    // Play/Stop vocal phrase preview toggle (only when visible)
+    // Independent Play/Stop toggle
     {
         const auto pr = getPlayToggleRect();
         const bool playVisible = (pr.getRight() < modeStripX - 4.0f || (!showModeStrip && pr.getRight() < toolStripX - 4.0f));
         if (playVisible && pr.contains(e.position)) {
-            if (auto* psrc = getPrimaryARASource()) {
-                const bool isPrev = psrc->auditionActiveFlag.load(std::memory_order_relaxed)
-                    && psrc->auditionMode.load(std::memory_order_relaxed) == 2;
-                if (isPrev) {
-                    psrc->stopAudition();
-                } else {
-                    const double psr = std::max(8000.0, psrc->getSampleRate());
-                    const int64_t totalLen = psrc->getSampleCount();
-                    const int64_t startSamp = !psrc->detectedNotes.empty()
-                        ? std::max<int64_t>(0, std::min<int64_t>(totalLen - 1, static_cast<int64_t>(viewStartSec * psr)))
-                        : 0;
-                    const int64_t endSamp = !psrc->detectedNotes.empty()
-                        ? std::min<int64_t>(totalLen, psrc->detectedNotes.back().endSample + static_cast<int64_t>(psr * 0.2))
-                        : totalLen;
-                    psrc->triggerPhrasePreview(startSamp, endSamp);
-                }
-                repaint();
+            toggleEditorPlayback();
+            return;
+        }
+    }
+
+    // Note Audition On/Off Speaker toggle
+    {
+        const auto ar = getAuditionToggleRect();
+        const bool audVisible = (ar.getRight() < modeStripX - 4.0f || (!showModeStrip && ar.getRight() < toolStripX - 4.0f));
+        if (audVisible && ar.contains(e.position)) {
+            noteAuditionEnabled = !noteAuditionEnabled;
+            repaint();
+            return;
+        }
+    }
+
+    // Timeline ruler click: seek independent playbar directly (works anywhere including past clip end!)
+    {
+        const auto plotR = getEditorPlotBounds();
+        if (e.position.x >= plotR.getX() && e.position.x <= plotR.getRight()
+            && e.position.y >= kMenuBarH + kToolbarH && e.position.y < plotR.getY()) {
+            if (auto* rsrc = getPrimaryARASource()) {
+                const double rsr = std::max(8000.0, rsrc->getSampleRate());
+                const double clickSec = std::max(0.0, screenXToTime(e.position.x, plotR));
+                const int64_t samp = static_cast<int64_t>(clickSec * rsr);
+                editorPlayheadSample = samp;
+                if (editorIsPlaying) startEditorPlaybackFrom(samp);
+                else repaint();
             }
             return;
         }
@@ -2794,9 +3583,12 @@ void ToneBlobAudioProcessorEditor::mouseDown(const juce::MouseEvent& e) {
     if (toolIdx >= 0) {
         activeTool = kStripOrder[toolIdx];
         hoveredTransitionIndex = -1;
-        if (activeTool == ToolMode::Split || activeTool == ToolMode::Pan || activeTool == ToolMode::Zoom) {
+        if (activeTool != ToolMode::Main) {
             voviousNoteIndex = -1;
             hoveredVoviousHandle = VoviousHandle::None;
+        }
+        if (activeTool != ToolMode::Draw && draftCurveNoteIndex >= 0) {
+            commitDraftCurve();
         }
         setMouseCursor(getActiveToolCursor());
         repaint();
@@ -2879,8 +3671,63 @@ void ToneBlobAudioProcessorEditor::mouseDown(const juce::MouseEvent& e) {
         return;
     }
 
-    // Brush Draw tool starts ANYWHERE in the plot area — inside OR outside notes!
+    // Vovious draft [ ✕ | ✓ ] pill bar hit-test (works even before checking Draw tool)
+    if (draftCurveNoteIndex >= 0 && static_cast<size_t>(draftCurveNoteIndex) < src->detectedNotes.size()) {
+        const auto bar = getDraftBarBounds(src->detectedNotes[static_cast<size_t>(draftCurveNoteIndex)], sr, plot);
+        if (bar.contains(e.position)) {
+            if (e.position.x < bar.getCentreX()) cancelDraftCurve();
+            else commitDraftCurve();
+            return;
+        }
+    }
+
+    // Brush Draw tool: drag existing hollow circle nodes OR draw a new Vovious curve anywhere!
     if (activeTool == ToolMode::Draw) {
+        // 1. Prefer dragging nodes of the active draft curve
+        if (draftCurveNoteIndex >= 0 && static_cast<size_t>(draftCurveNoteIndex) < src->detectedNotes.size()) {
+            const auto& db = src->detectedNotes[static_cast<size_t>(draftCurveNoteIndex)];
+            const float x1 = timeToScreenX(static_cast<double>(db.startSample) / sr, plot);
+            const float x2 = timeToScreenX(static_cast<double>(db.endSample) / sr, plot);
+            const float bw = std::max(10.0f, x2 - x1);
+            for (size_t k = 0; k < draftCurveNodes.size(); ++k) {
+                const float px = x1 + draftCurveNodes[k].t * bw;
+                const float py = midiToScreenY(db.targetMidi + draftCurveNodes[k].offset, plot);
+                if (e.position.getDistanceFrom({ px, py }) <= 9.5f) {
+                    dragKind = DragKind::DragCurveNode;
+                    dragNoteIndex = draftCurveNoteIndex;
+                    dragCurveNodeIndex = static_cast<int>(k);
+                    repaint();
+                    return;
+                }
+            }
+        }
+        // 2. Also allow dragging nodes on any already-committed curve (auto-opens draft for that note!)
+        for (size_t i = 0; i < src->detectedNotes.size(); ++i) {
+            const auto& nb = src->detectedNotes[i];
+            if (nb.customCurve.size() < 2) continue;
+            const float x1 = timeToScreenX(static_cast<double>(nb.startSample) / sr, plot);
+            const float x2 = timeToScreenX(static_cast<double>(nb.endSample) / sr, plot);
+            const float bw = std::max(10.0f, x2 - x1);
+            for (size_t k = 0; k < nb.customCurve.size(); ++k) {
+                const float px = x1 + nb.customCurve[k].t * bw;
+                const float py = midiToScreenY(nb.targetMidi + nb.customCurve[k].offset, plot);
+                if (e.position.getDistanceFrom({ px, py }) <= 9.5f) {
+                    if (draftCurveNoteIndex >= 0 && draftCurveNoteIndex != static_cast<int>(i)) commitDraftCurve();
+                    pushUndo();
+                    draftCurveNoteIndex = static_cast<int>(i);
+                    draftCurveBackup = nb.customCurve;
+                    draftCurveNodes = nb.customCurve;
+                    dragKind = DragKind::DragCurveNode;
+                    dragNoteIndex = static_cast<int>(i);
+                    dragCurveNodeIndex = static_cast<int>(k);
+                    repaint();
+                    return;
+                }
+            }
+        }
+
+        // 3. Otherwise start a new freehand stroke (committing any open draft first)
+        if (draftCurveNoteIndex >= 0) commitDraftCurve();
         pushUndo();
         dragKind = DragKind::DrawCurve;
         dragNoteIndex = -1;
@@ -2891,8 +3738,8 @@ void ToneBlobAudioProcessorEditor::mouseDown(const juce::MouseEvent& e) {
         return;
     }
 
-    // Vovious-style On-Note Hover Handles & Buttons (highest priority when hovering a note overlay)
-    if (activeTool != ToolMode::Split && activeTool != ToolMode::Pan && activeTool != ToolMode::Zoom
+    // Vovious-style On-Note Hover Handles & Buttons (ONLY in ToolMode::Main!)
+    if (activeTool == ToolMode::Main
         && voviousNoteIndex >= 0 && static_cast<size_t>(voviousNoteIndex) < src->detectedNotes.size()) {
         bool insideZone = false;
         const auto vh = hitTestVoviousHandle(e.position, src->detectedNotes[static_cast<size_t>(voviousNoteIndex)],
@@ -2904,7 +3751,7 @@ void ToneBlobAudioProcessorEditor::mouseDown(const juce::MouseEvent& e) {
             primarySelectedIndex = voviousNoteIndex;
 
             if (vh == VoviousHandle::BtnAudition) {
-                auditionNoteAt(voviousNoteIndex);
+                auditionNoteAt(voviousNoteIndex, true);
                 repaint();
                 return;
             }
@@ -3113,7 +3960,7 @@ void ToneBlobAudioProcessorEditor::mouseDrag(const juce::MouseEvent& e) {
         if (dragKind == DragKind::ZoomDrag) zoomDidDrag = true;
 
         const double totalSec = std::max(2.0, static_cast<double>(src->getSampleCount()) / sr);
-        const double nextSpan = std::clamp(dragInitViewSpan * std::exp(-static_cast<double>(dx) * 0.008), 1.0, totalSec);
+        const double nextSpan = std::clamp(dragInitViewSpan * std::exp(static_cast<double>(dx) * 0.008), 1.0, totalSec);
         const float initVSpan = std::max(4.0f, dragInitViewMaxMidi - dragInitViewMinMidi);
         const float nextVSpan = std::clamp(initVSpan * std::exp(-dy * 0.008f), 8.0f, kMaxMidiLimit - kMinMidiLimit);
 
@@ -3164,6 +4011,41 @@ void ToneBlobAudioProcessorEditor::mouseDrag(const juce::MouseEvent& e) {
                 if (primarySelectedIndex < 0) primarySelectedIndex = static_cast<int>(i);
             }
         }
+        repaint();
+        return;
+    }
+
+    if (dragKind == DragKind::VibSlider && activeVibSlider >= 0) {
+        const auto srRect = getVibSliderRect(activeVibSlider);
+        const float frac = std::clamp((e.position.x - (srRect.getX() + 5.0f)) / std::max(1.0f, srRect.getWidth() - 10.0f), 0.0f, 1.0f);
+        if (activeVibSlider == 0) vibDepthCents = frac * 120.0f;
+        else if (activeVibSlider == 1) vibOnsetPct = frac * 85.0f;
+        else if (activeVibSlider == 2) vibRateHz = 2.5f + frac * 6.5f;
+        else if (activeVibSlider == 3) vibNaturalPct = frac * 100.0f;
+        else if (activeVibSlider == 4) vibFadeInPct = 10.0f + frac * 90.0f;
+        else if (activeVibSlider == 5) vibTailDropCents = -45.0f + frac * 90.0f;
+        repaint();
+        return;
+    }
+
+    if (dragKind == DragKind::DragCurveNode && draftCurveNoteIndex >= 0
+        && static_cast<size_t>(draftCurveNoteIndex) < src->detectedNotes.size()
+        && dragCurveNodeIndex >= 0 && static_cast<size_t>(dragCurveNodeIndex) < draftCurveNodes.size()) {
+        auto& db = src->detectedNotes[static_cast<size_t>(draftCurveNoteIndex)];
+        const float x1 = timeToScreenX(static_cast<double>(db.startSample) / sr, plot);
+        const float x2 = timeToScreenX(static_cast<double>(db.endSample) / sr, plot);
+        const float bw = std::max(10.0f, x2 - x1);
+        const float rawT = std::clamp((e.position.x - x1) / bw, 0.0f, 1.0f);
+        const float minT = (dragCurveNodeIndex > 0) ? draftCurveNodes[static_cast<size_t>(dragCurveNodeIndex - 1)].t + 0.015f : 0.0f;
+        const float maxT = (static_cast<size_t>(dragCurveNodeIndex + 1) < draftCurveNodes.size())
+            ? draftCurveNodes[static_cast<size_t>(dragCurveNodeIndex + 1)].t - 0.015f : 1.0f;
+        const float clampedT = std::clamp(rawT, minT, std::max(minT, maxT));
+        const float offset = std::clamp(screenYToMidi(e.position.y, plot) - db.targetMidi, -6.0f, 6.0f);
+        draftCurveNodes[static_cast<size_t>(dragCurveNodeIndex)] = { clampedT, offset };
+        db.customCurve = draftCurveNodes;
+        showDragTooltip = true;
+        const int cents = static_cast<int>(std::round(offset * 100.0f));
+        dragTooltipText = (cents >= 0 ? "+" : "") + juce::String(cents) + "c";
         repaint();
         return;
     }
@@ -3223,9 +4105,47 @@ void ToneBlobAudioProcessorEditor::mouseDrag(const juce::MouseEvent& e) {
     } else if (dragKind == DragKind::NoteTiming) {
         const double dSec = (static_cast<double>(dx) / std::max(1.0, static_cast<double>(plot.getWidth()))) * viewSpanSec;
         const int64_t dSamp = static_cast<int64_t>(dSec * sr);
-        b.startSample = std::max<int64_t>(0, dragInitStartSample + dSamp);
-        b.endSample = std::max<int64_t>(b.startSample + 256, dragInitEndSample + dSamp);
-        dragTooltipText = juce::String(dSec >= 0.0 ? "+" : "") + juce::String(dSec * 1000.0, 0) + "ms";
+        const int64_t minDur = std::max<int64_t>(256, static_cast<int64_t>(0.05 * sr));
+        const int64_t noteDur = std::max(minDur, dragInitEndSample - dragInitStartSample);
+        int64_t newStart = std::max<int64_t>(0, dragInitStartSample + dSamp);
+        int64_t newEnd = newStart + noteDur;
+
+        // Restore ONLY immediately adjacent neighbors to their initial drag snapshot before clamping
+        const bool hasPrev = (dragNoteIndex > 0 && static_cast<size_t>(dragNoteIndex - 1) < dragInitNotes.size());
+        const bool hasNext = (static_cast<size_t>(dragNoteIndex + 1) < src->detectedNotes.size()
+                              && static_cast<size_t>(dragNoteIndex + 1) < dragInitNotes.size());
+        if (hasPrev) src->detectedNotes[static_cast<size_t>(dragNoteIndex - 1)].endSample = dragInitNotes[static_cast<size_t>(dragNoteIndex - 1)].endSample;
+        if (hasNext) src->detectedNotes[static_cast<size_t>(dragNoteIndex + 1)].startSample = dragInitNotes[static_cast<size_t>(dragNoteIndex + 1)].startSample;
+
+        // Push/compress ONLY the immediately adjacent neighbor (never shifts the whole line!)
+        if (hasPrev) {
+            auto& prev = src->detectedNotes[static_cast<size_t>(dragNoteIndex - 1)];
+            const auto& prevInit = dragInitNotes[static_cast<size_t>(dragNoteIndex - 1)];
+            const int64_t prevMinEnd = prev.startSample + minDur;
+            if (newStart < prevInit.endSample) {
+                if (newStart < prevMinEnd) {
+                    newStart = prevMinEnd;
+                    newEnd = newStart + noteDur;
+                }
+                prev.endSample = newStart;
+            }
+        }
+        if (hasNext) {
+            auto& next = src->detectedNotes[static_cast<size_t>(dragNoteIndex + 1)];
+            const auto& nextInit = dragInitNotes[static_cast<size_t>(dragNoteIndex + 1)];
+            const int64_t nextMaxStart = next.endSample - minDur;
+            if (newEnd > nextInit.startSample) {
+                if (newEnd > nextMaxStart) {
+                    newEnd = nextMaxStart;
+                    newStart = std::max<int64_t>(0, newEnd - noteDur);
+                }
+                next.startSample = newEnd;
+            }
+        }
+        b.startSample = newStart;
+        b.endSample = std::max<int64_t>(newStart + minDur, newEnd);
+        const double actualMs = (static_cast<double>(b.startSample - dragInitStartSample) / sr) * 1000.0;
+        dragTooltipText = juce::String(actualMs >= 0.0 ? "+" : "") + juce::String(actualMs, 0) + "ms";
     } else if (dragKind == DragKind::NoteResizeLeft) {
         const double dSec = (static_cast<double>(dx) / std::max(1.0, static_cast<double>(plot.getWidth()))) * viewSpanSec;
         b.startSample = std::clamp(dragInitStartSample + static_cast<int64_t>(dSec * sr), int64_t(0), b.endSample - 256);
@@ -3250,11 +4170,29 @@ void ToneBlobAudioProcessorEditor::mouseUp(const juce::MouseEvent& e) {
         paletteOpen = false;
         paletteDragged = false;
         hoveredPaletteIndex = -1;
-        if (activeTool == ToolMode::Split || activeTool == ToolMode::Pan || activeTool == ToolMode::Zoom) {
+        if (activeTool != ToolMode::Main) {
             voviousNoteIndex = -1;
             hoveredVoviousHandle = VoviousHandle::None;
         }
+        if (activeTool != ToolMode::Draw && draftCurveNoteIndex >= 0) commitDraftCurve();
         setMouseCursor(getActiveToolCursor());
+        repaint();
+        return;
+    }
+
+    if (dragKind == DragKind::VibSlider) {
+        activeVibSlider = -1;
+        dragKind = DragKind::None;
+        repaint();
+        return;
+    }
+
+    if (dragKind == DragKind::DragCurveNode) {
+        dragCurveNodeIndex = -1;
+        dragKind = DragKind::None;
+        dragNoteIndex = -1;
+        showDragTooltip = false;
+        syncNotesToAudio();
         repaint();
         return;
     }
@@ -3280,8 +4218,9 @@ void ToneBlobAudioProcessorEditor::mouseUp(const juce::MouseEvent& e) {
                 return sorted.back().midi;
             };
 
-            bool anyUpdated = false;
-            for (auto& note : src->detectedNotes) {
+            std::vector<std::pair<int, std::vector<toneblob::CurveNode>>> touched;
+            for (size_t ni = 0; ni < src->detectedNotes.size(); ++ni) {
+                const auto& note = src->detectedNotes[ni];
                 const double nStart = static_cast<double>(note.startSample) / sr;
                 const double nEnd = static_cast<double>(note.endSample) / sr;
                 const double nLen = std::max(0.01, nEnd - nStart);
@@ -3289,28 +4228,42 @@ void ToneBlobAudioProcessorEditor::mouseUp(const juce::MouseEvent& e) {
 
                 const double ovStart = std::max(nStart, strokeMinT);
                 const double ovEnd = std::min(nEnd, strokeMaxT);
-                if (ovEnd - ovStart < 0.004) continue;
+                if (ovEnd - ovStart < 0.008) continue;
 
-                std::vector<toneblob::CurveNode> kept;
-                const int steps = std::clamp(static_cast<int>((ovEnd - ovStart) / 0.018) + 2, 3, 28);
-                for (int s = 0; s < steps; ++s) {
-                    const double u = static_cast<double>(s) / static_cast<double>(steps - 1);
+                std::vector<toneblob::CurveNode> raw;
+                const int samples = std::clamp(static_cast<int>((ovEnd - ovStart) / 0.006) + 2, 4, 160);
+                for (int s = 0; s < samples; ++s) {
+                    const double u = static_cast<double>(s) / static_cast<double>(samples - 1);
                     const double ts = ovStart + (ovEnd - ovStart) * u;
                     const float tn = std::clamp(static_cast<float>((ts - nStart) / nLen), 0.0f, 1.0f);
                     const float off = std::clamp(sampleMidiAt(ts) - note.targetMidi, -6.0f, 6.0f);
-                    kept.push_back({ tn, off });
+                    raw.push_back({ tn, off });
                 }
-                if (kept.size() >= 3) {
-                    std::vector<toneblob::CurveNode> sm = kept;
-                    for (size_t i = 1; i + 1 < kept.size(); ++i) {
-                        sm[i].offset = 0.25f * kept[i - 1].offset + 0.50f * kept[i].offset + 0.25f * kept[i + 1].offset;
-                    }
-                    kept = std::move(sm);
+                auto simplified = simplifyCurveToVoviousNodes(raw);
+                if (simplified.size() >= 2) {
+                    touched.emplace_back(static_cast<int>(ni), std::move(simplified));
                 }
-                note.customCurve = std::move(kept);
-                anyUpdated = true;
             }
-            if (anyUpdated) syncNotesToAudio();
+
+            if (touched.size() == 1) {
+                // Single note: enter Vovious draft edit mode with sparse peak/valley circles + [ ✕ | ✓ ] pill!
+                const int ni = touched[0].first;
+                auto& note = src->detectedNotes[static_cast<size_t>(ni)];
+                draftCurveBackup = note.customCurve;
+                draftCurveNodes = std::move(touched[0].second);
+                draftCurveNoteIndex = ni;
+                note.customCurve = draftCurveNodes;
+                selectedNoteIndices.clear();
+                selectedNoteIndices.insert(ni);
+                primarySelectedIndex = ni;
+                syncNotesToAudio();
+            } else if (touched.size() > 1) {
+                // Multi-note stroke: apply simplified sparse curves to all touched notes directly
+                for (auto& item : touched) {
+                    src->detectedNotes[static_cast<size_t>(item.first)].customCurve = std::move(item.second);
+                }
+                syncNotesToAudio();
+            }
         }
         drawStrokeWorld.clear();
         drawStroke.clear();
@@ -3347,6 +4300,8 @@ void ToneBlobAudioProcessorEditor::mouseUp(const juce::MouseEvent& e) {
 }
 
 void ToneBlobAudioProcessorEditor::mouseDoubleClick(const juce::MouseEvent& e) {
+    grabKeyboardFocus();
+    if (vibPanelOpen && getVibPanelBounds().contains(e.position)) return;
     if (getBlobSliderRect().contains(e.position)) {
         blobScale = 1.0f;
         repaint();
@@ -3367,6 +4322,46 @@ void ToneBlobAudioProcessorEditor::mouseDoubleClick(const juce::MouseEvent& e) {
     }
     const double sr = std::max(8000.0, src->getSampleRate());
     const auto params = audioProcessor.readPitchParams();
+
+    // In Draw tool: double-click hollow node to delete (>2 nodes) OR double-click near curve to insert node!
+    if (activeTool == ToolMode::Draw && plot.contains(e.position)) {
+        if (draftCurveNoteIndex >= 0 && static_cast<size_t>(draftCurveNoteIndex) < src->detectedNotes.size()) {
+            auto& db = src->detectedNotes[static_cast<size_t>(draftCurveNoteIndex)];
+            const float x1 = timeToScreenX(static_cast<double>(db.startSample) / sr, plot);
+            const float x2 = timeToScreenX(static_cast<double>(db.endSample) / sr, plot);
+            const float bw = std::max(10.0f, x2 - x1);
+            // Delete node
+            if (draftCurveNodes.size() > 2) {
+                for (size_t k = 0; k < draftCurveNodes.size(); ++k) {
+                    const float px = x1 + draftCurveNodes[k].t * bw;
+                    const float py = midiToScreenY(db.targetMidi + draftCurveNodes[k].offset, plot);
+                    if (e.position.getDistanceFrom({ px, py }) <= 9.5f) {
+                        draftCurveNodes.erase(draftCurveNodes.begin() + static_cast<std::ptrdiff_t>(k));
+                        db.customCurve = draftCurveNodes;
+                        syncNotesToAudio();
+                        repaint();
+                        return;
+                    }
+                }
+            }
+            // Insert node near segment
+            for (size_t k = 0; k + 1 < draftCurveNodes.size(); ++k) {
+                const juce::Point<float> a(x1 + draftCurveNodes[k].t * bw, midiToScreenY(db.targetMidi + draftCurveNodes[k].offset, plot));
+                const juce::Point<float> b(x1 + draftCurveNodes[k + 1].t * bw, midiToScreenY(db.targetMidi + draftCurveNodes[k + 1].offset, plot));
+                const juce::Line<float> seg(a, b);
+                juce::Point<float> nearest;
+                if (seg.getDistanceFromPoint(e.position, nearest) <= 10.0f) {
+                    const float tn = std::clamp((e.position.x - x1) / bw, draftCurveNodes[k].t + 0.015f, draftCurveNodes[k + 1].t - 0.015f);
+                    const float off = std::clamp(screenYToMidi(e.position.y, plot) - db.targetMidi, -6.0f, 6.0f);
+                    draftCurveNodes.insert(draftCurveNodes.begin() + static_cast<std::ptrdiff_t>(k + 1), { tn, off });
+                    db.customCurve = draftCurveNodes;
+                    syncNotesToAudio();
+                    repaint();
+                    return;
+                }
+            }
+        }
+    }
 
     // In Split (Cut) tool, double-clicking on a vertical cut seam merges adjacent split notes back together!
     if (activeTool == ToolMode::Split && src->detectedNotes.size() >= 2 && plot.contains(e.position)) {
@@ -3412,26 +4407,17 @@ void ToneBlobAudioProcessorEditor::mouseDoubleClick(const juce::MouseEvent& e) {
         return;
     }
 
-    // Double-click empty space: toggle standalone vocal-only preview right at clicked position (no host music!)
+    // Double-click ANYWHERE (empty space, before clip, OR past clip end): move playbar & toggle independent playback!
     if (plot.contains(e.position)) {
-        const bool isPreviewPlaying = src->auditionActiveFlag.load(std::memory_order_relaxed)
-            && src->auditionMode.load(std::memory_order_relaxed) == 2;
-        if (isPreviewPlaying) {
-            src->stopAudition();
+        const double clickSec = std::max(0.0, screenXToTime(e.position.x, plot));
+        const int64_t startSamp = static_cast<int64_t>(clickSec * sr);
+        if (editorIsPlaying) {
+            stopEditorPlayback();
+            editorPlayheadSample = startSamp;
+            repaint();
         } else {
-            const double clickSec = std::max(0.0, screenXToTime(e.position.x, plot));
-            const int64_t startSamp = static_cast<int64_t>(clickSec * sr);
-            int64_t endSamp = static_cast<int64_t>(src->getSampleCount());
-            if (!src->detectedNotes.empty()) {
-                endSamp = std::max(endSamp, src->detectedNotes.back().endSample);
-            }
-            if (startSamp < endSamp - 64) {
-                src->triggerPhrasePreview(startSamp, endSamp);
-            } else if (!src->detectedNotes.empty()) {
-                src->triggerPhrasePreview(src->detectedNotes.front().startSample, endSamp);
-            }
+            startEditorPlaybackFrom(startSamp);
         }
-        repaint();
     }
 }
 
@@ -3469,6 +4455,21 @@ void ToneBlobAudioProcessorEditor::mouseWheelMove(const juce::MouseEvent& e, con
 }
 
 bool ToneBlobAudioProcessorEditor::keyPressed(const juce::KeyPress& key) {
+    if (draftCurveNoteIndex >= 0) {
+        if (key == juce::KeyPress::returnKey) { commitDraftCurve(); return true; }
+        if (key == juce::KeyPress::escapeKey) { cancelDraftCurve(); return true; }
+    }
+    if (vibPanelOpen && key == juce::KeyPress::escapeKey) {
+        vibPanelOpen = false;
+        activeVibSlider = -1;
+        repaint();
+        return true;
+    }
+    // Consume Space inside the VST3 editor so ONLY our independent playbar toggles (never Cubase project!)
+    if (key == juce::KeyPress::spaceKey || key.getKeyCode() == 32 || key.getTextCharacter() == ' ') {
+        toggleEditorPlayback();
+        return true;
+    }
     if (key.getModifiers().isCommandDown() || key.getModifiers().isCtrlDown()) {
         if (key.getKeyCode() == 'Z' || key.getKeyCode() == 'z') {
             if (key.getModifiers().isShiftDown()) redo(); else undo();
@@ -3516,10 +4517,11 @@ bool ToneBlobAudioProcessorEditor::keyPressed(const juce::KeyPress& key) {
     else if (c == 'h' || c == 'H') activeTool = ToolMode::Pan;
     else if (c == 'z' || c == 'Z') activeTool = ToolMode::Zoom;
     else return false;
-    if (activeTool == ToolMode::Split || activeTool == ToolMode::Pan || activeTool == ToolMode::Zoom) {
+    if (activeTool != ToolMode::Main) {
         voviousNoteIndex = -1;
         hoveredVoviousHandle = VoviousHandle::None;
     }
+    if (activeTool != ToolMode::Draw && draftCurveNoteIndex >= 0) commitDraftCurve();
     setMouseCursor(getActiveToolCursor());
     repaint();
     return true;

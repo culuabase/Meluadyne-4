@@ -416,21 +416,25 @@ bool ToneBlobARAPlaybackRenderer::processBlock(juce::AudioBuffer<float>& buffer,
             }
         }
 
-        // Stop phrase preview automatically if Cubase transport starts playing to avoid double voice
-        if (isHostPlaying && activeAuditionMode == 2) {
-            activeAuditionMode = 0;
-            activeSource->auditionActiveFlag.store(false, std::memory_order_relaxed);
-            activeSource->previewPlayheadSample.store(-1, std::memory_order_relaxed);
-            auditionEngine.reset();
-            lastAuditionSample = 0.0f;
-        }
-
-        if (activeAuditionMode != 0 && cachedAudio != nullptr && numSamples <= tempAuditionBuffer.getNumSamples()) {
-            const int64_t cacheLen = cachedAudio->getNumSamples();
-            if (auditionCursor >= auditionEnd || auditionCursor >= cacheLen) {
+        // Independent Melodyne-style playbar: never auto-stop when Cubase host transport plays or stops.
+        if (activeAuditionMode != 0 && numSamples <= tempAuditionBuffer.getNumSamples()) {
+            const int64_t cacheLen = (cachedAudio != nullptr) ? cachedAudio->getNumSamples() : 0;
+            if (auditionCursor >= auditionEnd) {
+                activeSource->previewPlayheadSample.store(auditionEnd, std::memory_order_relaxed);
                 activeAuditionMode = 0;
                 activeSource->auditionActiveFlag.store(false, std::memory_order_relaxed);
-                activeSource->previewPlayheadSample.store(-1, std::memory_order_relaxed);
+                auditionEngine.reset();
+                lastAuditionSample = 0.0f;
+            } else if (activeAuditionMode == 2 && (cachedAudio == nullptr || auditionCursor >= cacheLen)) {
+                // Playbar travels silently past clip end (or before audio cache loads) just like Melodyne
+                activeSource->previewPlayheadSample.store(auditionCursor, std::memory_order_relaxed);
+                auditionEngine.reset();
+                lastAuditionSample = 0.0f;
+                const int64_t step = std::min<int64_t>(numSamples, auditionEnd - auditionCursor);
+                auditionCursor += std::max<int64_t>(1, step);
+            } else if (cachedAudio == nullptr || auditionCursor >= cacheLen) {
+                activeAuditionMode = 0;
+                activeSource->auditionActiveFlag.store(false, std::memory_order_relaxed);
                 auditionEngine.reset();
                 lastAuditionSample = 0.0f;
             } else {
@@ -481,7 +485,7 @@ bool ToneBlobARAPlaybackRenderer::processBlock(juce::AudioBuffer<float>& buffer,
                     for (int ch = 0; ch < buffer.getNumChannels(); ++ch) {
                         buffer.addFrom(ch, 0, tempAuditionBuffer, 0, 0, avail);
                     }
-                    auditionCursor += avail;
+                    auditionCursor += (activeAuditionMode == 2 && avail < numSamples) ? numSamples : avail;
                 }
             }
         }

@@ -334,7 +334,7 @@ float OfflinePitchEngine::detectYinLinear(const float* data, int windowSize, dou
 
     float sumSq = 0.0f;
     for (int i = 0; i < windowSize; ++i) sumSq += data[i] * data[i];
-    if (std::sqrt(sumSq / static_cast<float>(windowSize)) < 0.0018f) return 0.0f;
+    if (std::sqrt(sumSq / static_cast<float>(windowSize)) < 0.0003f) return 0.0f;
 
     if (static_cast<int>(cmndf.size()) <= maxLag) cmndf.resize(static_cast<size_t>(maxLag + 1), 1.0f);
     cmndf[0] = 1.0f;
@@ -427,17 +427,17 @@ std::vector<NoteBlob> OfflinePitchEngine::analyzeOfflineClip(const float* sample
         }
         const float rms = std::sqrt(sumSq / static_cast<float>(win));
         if (rms > maxRms) maxRms = rms;
-        if (rms > 0.0018f) activeRms.push_back(rms);
+        if (rms > 0.00035f) activeRms.push_back(rms);
         frames.push_back({ pos, 0.0f, rms, static_cast<float>(zc) / static_cast<float>(win) });
     }
 
-    // Sensitive adaptive vocal floor: preserves soft verses, breaths & quiet syllables instead of cutting them out
-    float rmsThreshold = std::max(0.0018f, maxRms * 0.022f);
+    // Sensitive adaptive vocal floor: preserves soft verses, breaths, whispers & quiet tails instead of skipping them
+    float rmsThreshold = std::max(0.0004f, maxRms * 0.008f);
     if (activeRms.size() >= 10) {
         const size_t pIdx = activeRms.size() * 25 / 100;
         std::nth_element(activeRms.begin(), activeRms.begin() + static_cast<std::ptrdiff_t>(pIdx), activeRms.end());
         const float floorEst = activeRms[pIdx];
-        rmsThreshold = std::clamp(floorEst * 0.22f, 0.0018f, std::max(0.0018f, maxRms * 0.032f));
+        rmsThreshold = std::clamp(floorEst * 0.14f, 0.0004f, std::max(0.0004f, maxRms * 0.020f));
     }
 
     std::vector<float> cmndf(static_cast<size_t>(win / 2 + 2), 1.0f);
@@ -479,7 +479,7 @@ std::vector<NoteBlob> OfflinePitchEngine::analyzeOfflineClip(const float* sample
     int gapCount = 0;
 
     auto commit = [&]() {
-        if (current.size() >= 8) {
+        if (current.size() >= 4) {
             const size_t tStart = std::min(current.size() - 1, static_cast<size_t>(current.size() * 0.14f));
             const size_t tEnd = std::max(tStart + 1, static_cast<size_t>(current.size() * 0.88f));
             std::vector<float> stableMidis;
@@ -523,7 +523,7 @@ std::vector<NoteBlob> OfflinePitchEngine::analyzeOfflineClip(const float* sample
             std::vector<float> rawEnv(envPts, 0.5f);
             for (size_t i = 0; i < envPts; ++i) {
                 const size_t idx = (i * (current.size() - 1)) / std::max<size_t>(1, envPts - 1);
-                rawEnv[i] = std::clamp(current[idx].rms / maxSegRms, 0.22f, 1.0f);
+                rawEnv[i] = std::clamp(current[idx].rms / maxSegRms, 0.14f, 1.0f);
             }
             b.envPeaks.resize(envPts, 0.5f);
             for (size_t i = 0; i < envPts; ++i) {
@@ -597,7 +597,7 @@ std::vector<NoteBlob> OfflinePitchEngine::analyzeOfflineClip(const float* sample
     };
     std::vector<Frame> unvoiced;
     auto commitUnvoiced = [&]() {
-        if (unvoiced.size() >= 8) {
+        if (unvoiced.size() >= 4) {
             float maxSegRms = 0.001f;
             for (const auto& uf : unvoiced) maxSegRms = std::max(maxSegRms, uf.rms);
             NoteBlob b;
@@ -613,13 +613,13 @@ std::vector<NoteBlob> OfflinePitchEngine::analyzeOfflineClip(const float* sample
             b.envPeaks.reserve(numPts);
             for (size_t i = 0; i < numPts; ++i) {
                 const size_t idx = (i * (unvoiced.size() - 1)) / std::max<size_t>(1, numPts - 1);
-                b.envPeaks.push_back(std::clamp(unvoiced[idx].rms / maxSegRms, 0.22f, 1.0f));
+                b.envPeaks.push_back(std::clamp(unvoiced[idx].rms / maxSegRms, 0.12f, 1.0f));
             }
             blobs.push_back(std::move(b));
         }
         unvoiced.clear();
     };
-    const float unvoicedFloor = std::max(0.0018f, rmsThreshold * 0.72f);
+    const float unvoicedFloor = std::max(0.00025f, std::min(rmsThreshold * 0.65f, maxRms * 0.003f));
     for (const auto& f : frames) {
         if (f.rms >= unvoicedFloor && !isCovered(f.pos + win / 2)) {
             unvoiced.push_back(f);
@@ -628,6 +628,62 @@ std::vector<NoteBlob> OfflinePitchEngine::analyzeOfflineClip(const float* sample
         }
     }
     commitUnvoiced();
+
+    // Final gap-filling pass: cover ALL remaining empty/silent spans >= 40ms across [0, numSamples]
+    // so leading silence, mid-phrase pauses & trailing tails are always analyzed and editable!
+    std::sort(blobs.begin(), blobs.end(), [](const NoteBlob& a, const NoteBlob& b) {
+        return a.startSample < b.startSample;
+    });
+    const int64_t minGapSamples = static_cast<int64_t>(sampleRate * 0.04);
+    const float normRefRms = std::max(0.001f, maxRms);
+    std::vector<NoteBlob> gapBlobs;
+    auto pushGapBlob = [&](int64_t gs, int64_t ge) {
+        if (ge - gs < minGapSamples) return;
+        const int64_t maxChunk = static_cast<int64_t>(sampleRate * 2.0);
+        for (int64_t cs = gs; cs < ge; cs += maxChunk) {
+            const int64_t ce = std::min(ge, cs + maxChunk);
+            if (ce - cs < minGapSamples) continue;
+            NoteBlob gb;
+            gb.startSample = cs;
+            gb.endSample = ce;
+            gb.origStartSample = cs;
+            gb.origEndSample = ce;
+            gb.origMidi = nearestMidi((cs + ce) / 2);
+            gb.targetMidi = gb.origMidi;
+            gb.isSibilant = true;
+            const size_t numPts = std::clamp<size_t>(static_cast<size_t>((ce - cs) / hop), 12, 48);
+            gb.contour.assign(numPts, 0.0f);
+            gb.envPeaks.resize(numPts, 0.08f);
+            const int64_t segLen = ce - cs;
+            const int64_t binW = std::max<int64_t>(1, segLen / static_cast<int64_t>(numPts));
+            for (size_t k = 0; k < numPts; ++k) {
+                const int64_t b0 = cs + static_cast<int64_t>(k) * binW;
+                const int64_t b1 = std::min(ce, b0 + binW);
+                double sq = 0.0;
+                int64_t cnt = 0;
+                const int64_t step = std::max<int64_t>(1, (b1 - b0) / 64);
+                for (int64_t i = b0; i < b1; i += step) {
+                    const float v = clean[static_cast<size_t>(i)];
+                    sq += static_cast<double>(v) * static_cast<double>(v);
+                    ++cnt;
+                }
+                const float binRms = cnt > 0 ? std::sqrt(static_cast<float>(sq / static_cast<double>(cnt))) : 0.0f;
+                gb.envPeaks[k] = std::clamp(binRms / normRefRms, 0.08f, 0.42f);
+            }
+            gapBlobs.push_back(std::move(gb));
+        }
+    };
+    int64_t cursor = 0;
+    for (const auto& b : blobs) {
+        if (b.startSample > cursor + minGapSamples) {
+            pushGapBlob(cursor, b.startSample);
+        }
+        cursor = std::max(cursor, b.endSample);
+    }
+    if (numSamples > cursor + minGapSamples) {
+        pushGapBlob(cursor, numSamples);
+    }
+    for (auto& gb : gapBlobs) blobs.push_back(std::move(gb));
 
     stitchConnectedNotes(blobs, sampleRate, true);
     return blobs;

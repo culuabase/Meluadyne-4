@@ -75,6 +75,7 @@ public:
     void mouseDoubleClick(const juce::MouseEvent&) override;
     void mouseWheelMove(const juce::MouseEvent&, const juce::MouseWheelDetails&) override;
     bool keyPressed(const juce::KeyPress&) override;
+    void visibilityChanged() override;
 
 private:
     enum class VoviousHandle : int {
@@ -122,6 +123,21 @@ private:
                                        const juce::Rectangle<float>& plot, bool& outInsideZone) const noexcept;
     void paintVoviousOverlay(juce::Graphics& g, const toneblob::NoteBlob& b, double sr,
                              const juce::Rectangle<float>& plot) const;
+    static std::vector<toneblob::CurveNode> simplifyCurveToVoviousNodes(const std::vector<toneblob::CurveNode>& raw);
+    static std::vector<toneblob::CurveNode> bakeVibratoNodes(const toneblob::NoteBlob& b, double sr,
+                                                             float depthCents, float onsetPct, float rateHz,
+                                                             float naturalPct, float fadeInPct, float tailDropCents);
+    juce::Rectangle<float> getDraftBarBounds(const toneblob::NoteBlob& b, double sr,
+                                             const juce::Rectangle<float>& plot) const noexcept;
+    void commitDraftCurve();
+    void cancelDraftCurve();
+    juce::Rectangle<float> getVibPanelBounds() const noexcept;
+    juce::Rectangle<float> getVibSliderRect(int index) const noexcept;
+    juce::Rectangle<float> getVibPresetRect(int index) const noexcept;
+    juce::Rectangle<float> getVibFooterBtnRect(int index) const noexcept;
+    void paintVibratoPanel(juce::Graphics& g, int selectedCount) const;
+    void applyVibratoParamsToSelected(bool enabled);
+    void bakeVibratoToVoviousDraw();
     void paintFloatingPalette(juce::Graphics& g) const;
     ToolMode hitTestPalette(juce::Point<float> pt) const noexcept;
     int hitTestPaletteIndex(juce::Point<float> pt) const noexcept;
@@ -130,8 +146,12 @@ private:
     juce::Rectangle<float> getModeToggleRect(int index) const noexcept;
     juce::Rectangle<float> getTrackToggleRect() const noexcept;
     juce::Rectangle<float> getPlayToggleRect() const noexcept;
+    juce::Rectangle<float> getAuditionToggleRect() const noexcept;
     juce::Rectangle<float> getMacroBtnRect(int index) const noexcept;
-    void auditionNoteAt(int index) const noexcept;
+    void auditionNoteAt(int index, bool force = false) const noexcept;
+    void toggleEditorPlayback();
+    void startEditorPlaybackFrom(int64_t sample);
+    void stopEditorPlayback();
     int hitTestToolStrip(juce::Point<float> pt) const noexcept;
     int hitTestTransitionArc(juce::Point<float> pt, const std::vector<toneblob::NoteBlob>& notes,
                              const juce::Rectangle<float>& plot, double sr) const noexcept;
@@ -166,6 +186,7 @@ private:
     bool darkMode = false;
     bool isBypassed = false;
     bool snapToScale = true;
+    bool noteAuditionEnabled = true;
     bool isCompactWidth = false;
 
     std::set<int> selectedNoteIndices;
@@ -178,6 +199,25 @@ private:
     int hoveredPaletteIndex = -1;
     float hoverSplitX = -1.0f;
     int hoverSplitNote = -1;
+
+    // Vovious-style Draw tool draft editing (hollow circle nodes + floating [✕ | ✓] bar)
+    int draftCurveNoteIndex = -1;
+    std::vector<toneblob::CurveNode> draftCurveNodes;
+    std::vector<toneblob::CurveNode> draftCurveBackup;
+    int dragCurveNodeIndex = -1;
+    int hoveredCurveNodeIndex = -1;
+    int hoveredDraftBtn = 0; // 0=none, 1=cancel, 2=apply
+
+    // Interactive Vibrato editor panel (matching web UI)
+    bool vibPanelOpen = false;
+    float vibDepthCents = 42.0f;
+    float vibOnsetPct = 38.0f;
+    float vibRateHz = 5.5f;
+    float vibNaturalPct = 72.0f;
+    float vibFadeInPct = 45.0f;
+    float vibTailDropCents = -8.0f;
+    int activeVibSlider = -1;
+    int hoveredVibBtn = -1; // 0..4 presets, 10=bake, 11=close, 12=apply
 
     // Right-click hold-drag-release palette
     bool paletteOpen = false;
@@ -208,6 +248,8 @@ private:
         NoteResizeRight,
         Transition,
         DrawCurve,
+        DragCurveNode,
+        VibSlider,
         Pan,
         ZoomDrag,
         CornerZoom,
@@ -256,6 +298,10 @@ private:
     // Undo / Redo snapshots
     std::vector<std::vector<toneblob::NoteBlob>> undoStack;
     std::vector<std::vector<toneblob::NoteBlob>> redoStack;
+
+    // Independent Melodyne-style editor playbar (never hijacked by Cubase host transport)
+    int64_t editorPlayheadSample = 0;
+    bool editorIsPlaying = false;
 
     // Remembered host BPM, audition dedupe & idle repaint guard
     double hostBpm = 120.0;

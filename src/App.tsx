@@ -41,6 +41,7 @@ interface SavedPrefs {
   pxPerSecond: number;
   pxPerSemitone: number;
   canvasTheme: CanvasTheme;
+  noteAuditionEnabled: boolean;
 }
 
 function loadPrefs(): Partial<SavedPrefs> {
@@ -92,6 +93,9 @@ export default function App() {
   const [timeGrid, setTimeGrid] = useState<TimeGrid>(initialPrefs.timeGrid ?? '1/8');
   const [pxPerSecond, setPxPerSecond] = useState<number>(initialPrefs.pxPerSecond ?? 210);
   const [pxPerSemitone, setPxPerSemitone] = useState<number>(initialPrefs.pxPerSemitone ?? 24);
+  const [noteAuditionEnabled, setNoteAuditionEnabled] = useState<boolean>(
+    initialPrefs.noteAuditionEnabled ?? true
+  );
 
   // Transport State
   const [playheadTime, setPlayheadTime] = useState<number>(0);
@@ -138,12 +142,13 @@ export default function App() {
         pxPerSecond,
         pxPerSemitone,
         canvasTheme,
+        noteAuditionEnabled,
       };
       localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify(payload));
     } catch {
       // Ignore storage quota errors
     }
-  }, [bpm, canvasTheme, keyRoot, pxPerSecond, pxPerSemitone, scaleType, snapToScale, timeGrid]);
+  }, [bpm, canvasTheme, keyRoot, noteAuditionEnabled, pxPerSecond, pxPerSemitone, scaleType, snapToScale, timeGrid]);
 
   const stopPlayback = useCallback(() => {
     if (rafRef.current !== null) {
@@ -374,10 +379,11 @@ export default function App() {
 
   const handleAuditionMidi = useCallback(
     (midi: number) => {
+      if (!noteAuditionEnabled) return;
       const ctx = ensureAudioContext();
       playReferenceTone(ctx, midi, 0.24, 0.14);
     },
-    [ensureAudioContext]
+    [ensureAudioContext, noteAuditionEnabled]
   );
 
   // Import local audio file offline
@@ -788,6 +794,7 @@ export default function App() {
         keyRoot={keyRoot}
         scaleType={scaleType}
         snapToScale={snapToScale}
+        noteAuditionEnabled={noteAuditionEnabled}
         bpm={bpm}
         timeGrid={timeGrid}
         selectedNotes={selectedNotes}
@@ -800,6 +807,7 @@ export default function App() {
         onToggleLoop={() => setIsLooping((l) => !l)}
         onToggleBypass={handleToggleBypass}
         onToggleRecord={handleToggleRecord}
+        onToggleNoteAudition={() => setNoteAuditionEnabled((v) => !v)}
         onImportAudio={triggerImportAudio}
         onKeyChange={setKeyRoot}
         onScaleChange={setScaleType}
@@ -944,7 +952,9 @@ export default function App() {
               stopPlayback();
             } else {
               setPlayheadTime(time);
-              startPlaybackFrom(Math.max(0, Math.min(duration, time)));
+              if (time < duration) {
+                startPlaybackFrom(Math.max(0, time));
+              }
             }
           }}
         />

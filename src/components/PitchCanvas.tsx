@@ -1839,7 +1839,7 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
       const initSemi = drag.startPxPerSemi ?? pxPerSemitone;
       const anchorT = drag.anchorTime ?? Math.max(0, screenXToTime(drag.startX));
       const anchorM = drag.anchorMidi ?? screenYToMidi(drag.startY);
-      const nextPxSec = clamp(initSec * Math.exp(dx * 0.008), 60, 700);
+      const nextPxSec = clamp(initSec * Math.exp(-dx * 0.008), 60, 700);
       const nextPxSemi = clamp(initSemi * Math.exp(-dy * 0.008), 12, 56);
       if (Math.hypot(dx, dy) >= 4) {
         drag.hasMutated = true;
@@ -1888,90 +1888,136 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
       return;
     }
 
-    const updated = notes.map((note) => {
-      const init = drag.initialNotes.get(note.id);
-      if (!init) return note;
-
-      if (drag.kind === 'move-pitch') {
-        const deltaSemi = -dy / pxPerSemitone;
-        const rawMidi = clamp(init.targetMidi + deltaSemi, MIDI_MIN, MIDI_MAX);
-        const targetMidi = fine
-          ? rawMidi
-          : snapToScale
-            ? snapMidiToScale(rawMidi, keyRoot, scaleType)
-            : Math.round(rawMidi);
-        drag.hasMutated = true;
-        return { ...note, targetMidi };
-      }
-
-      if (drag.kind === 'move-time') {
+    let updated: PitchNote[];
+    if (drag.kind === 'move-time' && drag.primaryId && drag.initialNotes.size === 1) {
+      const initPrimary = drag.initialNotes.get(drag.primaryId);
+      if (initPrimary) {
         const dt = dx / pxPerSecond;
         const step = getGridStepSeconds(bpm, timeGrid);
-        const snappedStart = fine ? init.start + dt : Math.round((init.start + dt) / (step * 0.5)) * (step * 0.5);
-        const len = init.end - init.start;
-        const nextStart = Math.max(0, snappedStart);
-        drag.hasMutated = true;
-        return { ...note, start: nextStart, end: nextStart + len };
-      }
+        const minDur = 0.05;
+        const len = Math.max(minDur, initPrimary.end - initPrimary.start);
+        const snappedStart = fine
+          ? initPrimary.start + dt
+          : Math.round((initPrimary.start + dt) / (step * 0.5)) * (step * 0.5);
 
-      if (drag.kind === 'resize-left') {
-        const dt = dx / pxPerSecond;
-        const nextStart = clamp(init.start + dt, 0, init.end - 0.06);
-        drag.hasMutated = true;
-        return { ...note, start: nextStart };
-      }
+        const sorted = [...notes].sort((a, b) => a.start - b.start);
+        const sIdx = sorted.findIndex((n) => n.id === drag.primaryId);
+        const prevNote = sIdx > 0 ? sorted[sIdx - 1] : null;
+        const nextNote = sIdx >= 0 && sIdx + 1 < sorted.length ? sorted[sIdx + 1] : null;
+        const prevOrig = prevNote ? (drag.initialNotes.get(prevNote.id) ?? prevNote) : null;
+        const nextOrig = nextNote ? (drag.initialNotes.get(nextNote.id) ?? nextNote) : null;
 
-      if (drag.kind === 'resize-right') {
-        const dt = dx / pxPerSecond;
-        const nextEnd = Math.max(init.start + 0.06, init.end + dt);
+        const minStart = prevOrig ? prevOrig.start + minDur : 0;
+        const maxStart = nextOrig ? Math.max(minStart, nextOrig.end - minDur - len) : Infinity;
+        const nextStart = clamp(snappedStart, minStart, maxStart);
+        const nextEnd = nextStart + len;
         drag.hasMutated = true;
-        return { ...note, end: nextEnd };
-      }
 
-      if (drag.kind === 'modulation') {
-        drag.hasMutated = true;
-        return { ...note, modulationPct: clamp(Math.round(init.modulationPct - dy * 1.4), 0, 220) };
+        updated = notes.map((note) => {
+          if (note.id === drag.primaryId) {
+            return { ...note, start: nextStart, end: nextEnd };
+          }
+          // Push/compress ONLY the immediately adjacent left neighbor's end
+          if (prevNote && note.id === prevNote.id) {
+            const basePrevEnd = prevOrig ? prevOrig.end : note.end;
+            return { ...note, end: nextStart < basePrevEnd ? nextStart : basePrevEnd };
+          }
+          // Push/compress ONLY the immediately adjacent right neighbor's start
+          if (nextNote && note.id === nextNote.id) {
+            const baseNextStart = nextOrig ? nextOrig.start : note.start;
+            return { ...note, start: nextEnd > baseNextStart ? nextEnd : baseNextStart };
+          }
+          return note;
+        });
+      } else {
+        updated = notes;
       }
+    } else {
+      updated = notes.map((note) => {
+        const init = drag.initialNotes.get(note.id);
+        if (!init) return note;
 
-      if (drag.kind === 'drift') {
-        drag.hasMutated = true;
-        return { ...note, driftPct: clamp(Math.round(init.driftPct - dy * 1.2), 0, 150) };
-      }
+        if (drag.kind === 'move-pitch') {
+          const deltaSemi = -dy / pxPerSemitone;
+          const rawMidi = clamp(init.targetMidi + deltaSemi, MIDI_MIN, MIDI_MAX);
+          const targetMidi = fine
+            ? rawMidi
+            : snapToScale
+              ? snapMidiToScale(rawMidi, keyRoot, scaleType)
+              : Math.round(rawMidi);
+          drag.hasMutated = true;
+          return { ...note, targetMidi };
+        }
 
-      if (drag.kind === 'formant') {
-        drag.hasMutated = true;
-        return { ...note, formantShift: Math.round(clamp(init.formantShift - dy / 14, -12, 12) * 10) / 10 };
-      }
+        if (drag.kind === 'move-time') {
+          const dt = dx / pxPerSecond;
+          const step = getGridStepSeconds(bpm, timeGrid);
+          const snappedStart = fine ? init.start + dt : Math.round((init.start + dt) / (step * 0.5)) * (step * 0.5);
+          const len = init.end - init.start;
+          const nextStart = Math.max(0, snappedStart);
+          drag.hasMutated = true;
+          return { ...note, start: nextStart, end: nextStart + len };
+        }
 
-      if (drag.kind === 'amplitude' || drag.kind === 'sibilant') {
-        if (drag.kind === 'sibilant' && !note.isSibilant) return note;
-        drag.hasMutated = true;
-        return { ...note, gainDb: Math.round(clamp(init.gainDb - dy / 10, -18, 12) * 10) / 10 };
-      }
+        if (drag.kind === 'resize-left') {
+          const dt = dx / pxPerSecond;
+          const nextStart = clamp(init.start + dt, 0, init.end - 0.06);
+          drag.hasMutated = true;
+          return { ...note, start: nextStart };
+        }
 
-      if (drag.kind === 'attack') {
-        drag.hasMutated = true;
-        const baseAtk = init.attackPct ?? 100;
-        const nextAtk = clamp(Math.round(baseAtk - dy * 1.1), 10, 200);
-        const mappedTrans = clamp(Math.round(48 - (nextAtk / 200) * 42), 4, 65);
-        return { ...note, attackPct: nextAtk, transitionMs: mappedTrans };
-      }
+        if (drag.kind === 'resize-right') {
+          const dt = dx / pxPerSecond;
+          const nextEnd = Math.max(init.start + 0.06, init.end + dt);
+          drag.hasMutated = true;
+          return { ...note, end: nextEnd };
+        }
 
-      if (drag.kind === 'fade') {
-        drag.hasMutated = true;
-        return { ...note, transitionMs: clamp(Math.round(init.transitionMs + dx * 0.5), 4, 80) };
-      }
+        if (drag.kind === 'modulation') {
+          drag.hasMutated = true;
+          return { ...note, modulationPct: clamp(Math.round(init.modulationPct - dy * 1.4), 0, 220) };
+        }
 
-      if (drag.kind === 'transition-smooth') {
-        drag.hasMutated = true;
-        const basePct = init.transitionSmoothPct ?? 50;
-        const nextPct = clamp(Math.round(basePct + dy * 1.15 - dx * 0.25), 0, 100);
-        const mappedMs = Math.round(6 + (nextPct / 100) * 86);
-        return { ...note, transitionSmoothPct: nextPct, transitionMs: mappedMs };
-      }
+        if (drag.kind === 'drift') {
+          drag.hasMutated = true;
+          return { ...note, driftPct: clamp(Math.round(init.driftPct - dy * 1.2), 0, 150) };
+        }
 
-      return note;
-    });
+        if (drag.kind === 'formant') {
+          drag.hasMutated = true;
+          return { ...note, formantShift: Math.round(clamp(init.formantShift - dy / 14, -12, 12) * 10) / 10 };
+        }
+
+        if (drag.kind === 'amplitude' || drag.kind === 'sibilant') {
+          if (drag.kind === 'sibilant' && !note.isSibilant) return note;
+          drag.hasMutated = true;
+          return { ...note, gainDb: Math.round(clamp(init.gainDb - dy / 10, -18, 12) * 10) / 10 };
+        }
+
+        if (drag.kind === 'attack') {
+          drag.hasMutated = true;
+          const baseAtk = init.attackPct ?? 100;
+          const nextAtk = clamp(Math.round(baseAtk - dy * 1.1), 10, 200);
+          const mappedTrans = clamp(Math.round(48 - (nextAtk / 200) * 42), 4, 65);
+          return { ...note, attackPct: nextAtk, transitionMs: mappedTrans };
+        }
+
+        if (drag.kind === 'fade') {
+          drag.hasMutated = true;
+          return { ...note, transitionMs: clamp(Math.round(init.transitionMs + dx * 0.5), 4, 80) };
+        }
+
+        if (drag.kind === 'transition-smooth') {
+          drag.hasMutated = true;
+          const basePct = init.transitionSmoothPct ?? 50;
+          const nextPct = clamp(Math.round(basePct + dy * 1.15 - dx * 0.25), 0, 100);
+          const mappedMs = Math.round(6 + (nextPct / 100) * 86);
+          return { ...note, transitionSmoothPct: nextPct, transitionMs: mappedMs };
+        }
+
+        return note;
+      });
+    }
 
     if (drag.primaryId) {
       const p = updated.find((n) => n.id === drag.primaryId);
@@ -2041,26 +2087,32 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
           }
           return sorted[sorted.length - 1].midi;
         };
-        let mutated = false;
-        const updated = notes.map((n) => {
-          if (maxT < n.start || minT > n.end) return n;
+        const touched: Array<{ noteId: string; curve: CustomCurveNode[] }> = [];
+        for (const n of notes) {
+          if (maxT < n.start || minT > n.end) continue;
           const ovStart = Math.max(n.start, minT);
           const ovEnd = Math.min(n.end, maxT);
-          if (ovEnd - ovStart < 0.004) return n;
+          if (ovEnd - ovStart < 0.008) continue;
           const len = Math.max(0.01, n.end - n.start);
-          const steps = Math.max(3, Math.min(24, Math.floor((ovEnd - ovStart) / 0.02) + 2));
-          const curve: CustomCurveNode[] = [];
+          const rawCurve: CustomCurveNode[] = [];
+          const steps = Math.max(8, Math.min(64, Math.floor((ovEnd - ovStart) / 0.01) + 2));
           for (let s = 0; s < steps; s++) {
             const ts = ovStart + ((ovEnd - ovStart) * s) / (steps - 1);
-            curve.push({
+            rawCurve.push({
               t: clamp((ts - n.start) / len, 0, 1),
-              offset: Number(clamp(sampleMidiAt(ts) - n.targetMidi, -6, 6).toFixed(3)),
+              offset: clamp(sampleMidiAt(ts) - n.targetMidi, -6, 6),
             });
           }
-          mutated = true;
-          return { ...n, customCurve: curve };
-        });
-        if (mutated) onNotesChange(updated, true, 'Vẽ đường cao độ ngoài nốt');
+          const curve = simplifyFreehandCurveToNodes(rawCurve);
+          if (curve.length >= 2) touched.push({ noteId: n.id, curve });
+        }
+        if (touched.length === 1) {
+          setDraftCurve({ noteId: touched[0].noteId, nodes: touched[0].curve });
+        } else if (touched.length > 1) {
+          const map = new Map(touched.map((item) => [item.noteId, item.curve]));
+          const updated = notes.map((n) => (map.has(n.id) ? { ...n, customCurve: map.get(n.id) } : n));
+          onNotesChange(updated, true, 'Vẽ đường cao độ (Vovious)');
+        }
         worldStrokeRef.current = [];
         setWorldStroke(null);
       } else {
@@ -2440,7 +2492,7 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
             e.stopPropagation();
             const dx = e.clientX - cd.startX;
             const dy = e.clientY - cd.startY;
-            const nextPxSec = clamp(cd.initPxSec * Math.exp(dx * 0.008), 60, 700);
+            const nextPxSec = clamp(cd.initPxSec * Math.exp(-dx * 0.008), 60, 700);
             const nextPxSemi = clamp(cd.initPxSemi * Math.exp(-dy * 0.008), 12, 56);
             onZoomChange(nextPxSec, nextPxSemi);
             const nextTotalW = Math.max(viewport.width - KEYBOARD_WIDTH, Math.ceil((duration + 1.0) * nextPxSec));

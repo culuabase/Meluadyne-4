@@ -46,11 +46,13 @@ public:
 
     void triggerPhrasePreview(int64_t startSample, int64_t endSample) noexcept {
         if (endSample <= startSample) return;
-        auditionStartSample.store(std::max<int64_t>(0, startSample), std::memory_order_relaxed);
+        const int64_t safeStart = std::max<int64_t>(0, startSample);
+        auditionStartSample.store(safeStart, std::memory_order_relaxed);
         auditionEndSample.store(endSample, std::memory_order_relaxed);
         auditionShiftSemi.store(0.0f, std::memory_order_relaxed);
         auditionFormant.store(0.0f, std::memory_order_relaxed);
         auditionGainDb.store(0.0f, std::memory_order_relaxed);
+        previewPlayheadSample.store(safeStart, std::memory_order_relaxed);
         auditionMode.store(2, std::memory_order_relaxed);
         auditionActiveFlag.store(true, std::memory_order_relaxed);
         auditionSeq.fetch_add(1, std::memory_order_release);
@@ -59,7 +61,6 @@ public:
     void stopAudition() noexcept {
         auditionMode.store(0, std::memory_order_relaxed);
         auditionActiveFlag.store(false, std::memory_order_relaxed);
-        previewPlayheadSample.store(-1, std::memory_order_relaxed);
         auditionSeq.fetch_add(1, std::memory_order_release);
     }
 
