@@ -141,6 +141,8 @@ private:
 
     ToneBlobARAAudioSource* getPrimaryARASource() const noexcept;
     juce::Rectangle<float> getEditorPlotBounds() const noexcept;
+    juce::Rectangle<float> getBlobSliderRect() const noexcept;
+    juce::Rectangle<float> getCornerZoomRect() const noexcept;
     float timeToScreenX(double sec, const juce::Rectangle<float>& plot) const noexcept;
     double screenXToTime(float x, const juce::Rectangle<float>& plot) const noexcept;
     float midiToScreenY(float midi, const juce::Rectangle<float>& plot) const noexcept;
@@ -207,6 +209,9 @@ private:
         Transition,
         DrawCurve,
         Pan,
+        ZoomDrag,
+        CornerZoom,
+        BlobScaleDrag,
         Marquee
     };
     DragKind dragKind = DragKind::None;
@@ -219,7 +224,14 @@ private:
     int64_t dragInitStartSample = 0;
     int64_t dragInitEndSample = 0;
     double dragInitViewStart = 0.0;
+    double dragInitViewSpan = 6.5;
     float dragInitViewMinMidi = 46.0f;
+    float dragInitViewMaxMidi = 72.0f;
+    float dragInitBlobScale = 1.0f;
+    double zoomAnchorTime = 0.0;
+    float zoomAnchorMidi = 60.0f;
+    bool zoomDidDrag = false;
+    bool zoomAltDown = false;
     std::vector<toneblob::NoteBlob> dragInitNotes;
     struct WorldDrawPt {
         double timeSec = 0.0;
@@ -235,6 +247,7 @@ private:
     double viewSpanSec = 6.5;
     float viewMinMidi = 46.0f;
     float viewMaxMidi = 72.0f;
+    float blobScale = 1.0f;
     bool autoFitted = false;
     bool pendingAnalyze = true;
     int analyzeRetryCountdown = 0;

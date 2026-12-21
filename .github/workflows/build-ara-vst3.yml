@@ -41,7 +41,7 @@ jobs:
             SRC_DIR="."
           fi
           VER=$(grep -Eo 'project\(MeLuadyne VERSION [0-9]+\.[0-9]+\.[0-9]+\)' "${SRC_DIR}/CMakeLists.txt" | grep -Eo '[0-9]+\.[0-9]+\.[0-9]+' || true)
-          if [ -z "$VER" ]; then VER="1.2.0"; fi
+          if [ -z "$VER" ]; then VER="1.2.1"; fi
           PKG_NAME="MeLuadyne_v${VER}_ARA2_VST3_${{ matrix.os_label }}"
           echo "src_dir=${SRC_DIR}" >> "$GITHUB_OUTPUT"
           echo "version=${VER}" >> "$GITHUB_OUTPUT"

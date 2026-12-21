@@ -66,6 +66,7 @@ type DragKind =
   | 'drag-curve-node'
   | 'transition-smooth'
   | 'pan'
+  | 'zoom-drag'
   | 'marquee'
   | 'scrub';
 
@@ -83,6 +84,11 @@ interface DragState {
   lastAuditionMidi: number | null;
   hasMutated: boolean;
   nodeIndex?: number;
+  startPxPerSec?: number;
+  startPxPerSemi?: number;
+  anchorTime?: number;
+  anchorMidi?: number;
+  altDown?: boolean;
 }
 
 const COL_TUNING_WIDTH = 22;
@@ -223,9 +229,23 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
   const [worldStroke, setWorldStroke] = useState<Array<{ time: number; midi: number }> | null>(null);
   const [hoveredNode, setHoveredNode] = useState<{ noteId: string; index: number } | null>(null);
   const [hoveredTransitionId, setHoveredTransitionId] = useState<string | null>(null);
+  const [blobScale, setBlobScale] = useState<number>(1.0);
+  const [zoomPivot, setZoomPivot] = useState<{ x: number; y: number } | null>(null);
   const dragRef = useRef<DragState | null>(null);
   const freehandPtsRef = useRef<CustomCurveNode[]>([]);
   const worldStrokeRef = useRef<Array<{ time: number; midi: number }>>([]);
+  const cornerDragRef = useRef<{
+    startX: number;
+    startY: number;
+    initPxSec: number;
+    initPxSemi: number;
+    centerTime: number;
+    centerMidi: number;
+  } | null>(null);
+  const blobSliderDragRef = useRef<{
+    startY: number;
+    initScale: number;
+  } | null>(null);
 
   const isClassic = canvasTheme === 'classic';
 
@@ -613,7 +633,7 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
 
       const cy = midiToScreenY(note.targetMidi);
       const gainScale = clamp(dbToLinear(note.gainDb), 0.35, 1.5);
-      const maxHalfH = Math.max(18, pxPerSemitone * 1.24);
+      const maxHalfH = Math.max(8, pxPerSemitone * 1.24 * blobScale);
       const isSelected = selectedIds.has(note.id);
       const isHovered = hoveredId === note.id;
       const flatL = flatLeftSet.has(note.id);
@@ -1114,6 +1134,29 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
       ctx.restore();
     }
 
+    // Subtle Melodyne zoom crosshair anchor while dragging Zoom tool
+    if (zoomPivot) {
+      ctx.save();
+      ctx.strokeStyle = isClassic ? 'rgba(20, 24, 30, 0.55)' : 'rgba(255, 224, 178, 0.65)';
+      ctx.lineWidth = 1;
+      ctx.setLineDash([3, 3]);
+      ctx.beginPath();
+      ctx.moveTo(KEYBOARD_WIDTH, Math.round(zoomPivot.y) + 0.5);
+      ctx.lineTo(w, Math.round(zoomPivot.y) + 0.5);
+      ctx.moveTo(Math.round(zoomPivot.x) + 0.5, RULER_HEIGHT);
+      ctx.lineTo(Math.round(zoomPivot.x) + 0.5, h);
+      ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.fillStyle = isClassic ? '#14181e' : '#ffe0b2';
+      ctx.beginPath();
+      ctx.arc(zoomPivot.x, zoomPivot.y, 3.2, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.strokeStyle = isClassic ? '#ffffff' : '#131417';
+      ctx.lineWidth = 1.2;
+      ctx.stroke();
+      ctx.restore();
+    }
+
     // Playhead line
     const phX = timeToScreenX(playheadTime);
     if (phX >= KEYBOARD_WIDTH && phX <= w) {
@@ -1403,6 +1446,7 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
 
     ctx.restore();
   }, [
+    blobScale,
     bpm,
     draftCurve,
     duration,
@@ -1433,6 +1477,7 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
     tool,
     viewport.height,
     viewport.width,
+    zoomPivot,
   ]);
 
   // Pointer Down
@@ -1450,8 +1495,28 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
     e.currentTarget.setPointerCapture(e.pointerId);
 
     if (tool === 'zoom' && x >= KEYBOARD_WIDTH && y >= RULER_HEIGHT) {
-      const factor = e.altKey ? 0.8 : 1.25;
-      onZoomChange(clamp(pxPerSecond * factor, 80, 580), pxPerSemitone);
+      const anchorTime = Math.max(0, screenXToTime(x));
+      const anchorMidi = screenYToMidi(y);
+      dragRef.current = {
+        kind: 'zoom-drag',
+        startX: x,
+        startY: y,
+        pointerX: x,
+        pointerY: y,
+        startScrollLeft: scrollLeft,
+        startScrollTop: scrollTop,
+        initialNotes: new Map(),
+        primaryId: null,
+        fineMode: false,
+        lastAuditionMidi: null,
+        hasMutated: false,
+        startPxPerSec: pxPerSecond,
+        startPxPerSemi: pxPerSemitone,
+        anchorTime,
+        anchorMidi,
+        altDown: e.altKey,
+      };
+      setZoomPivot({ x, y });
       return;
     }
 
@@ -1769,6 +1834,39 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
       return;
     }
 
+    if (drag.kind === 'zoom-drag') {
+      const initSec = drag.startPxPerSec ?? pxPerSecond;
+      const initSemi = drag.startPxPerSemi ?? pxPerSemitone;
+      const anchorT = drag.anchorTime ?? Math.max(0, screenXToTime(drag.startX));
+      const anchorM = drag.anchorMidi ?? screenYToMidi(drag.startY);
+      const nextPxSec = clamp(initSec * Math.exp(dx * 0.008), 60, 700);
+      const nextPxSemi = clamp(initSemi * Math.exp(-dy * 0.008), 12, 56);
+      if (Math.hypot(dx, dy) >= 4) {
+        drag.hasMutated = true;
+        onZoomChange(nextPxSec, nextPxSemi);
+        const nextTotalW = Math.max(viewport.width - KEYBOARD_WIDTH, Math.ceil((duration + 1.0) * nextPxSec));
+        const nextTotalH = NUM_SEMITONES * nextPxSemi;
+        const nextScrollL = clamp(
+          anchorT * nextPxSec - (drag.startX - KEYBOARD_WIDTH),
+          0,
+          Math.max(0, nextTotalW - (viewport.width - KEYBOARD_WIDTH))
+        );
+        const nextScrollT = clamp(
+          (MIDI_MAX - anchorM + 0.5) * nextPxSemi - (drag.startY - RULER_HEIGHT),
+          0,
+          Math.max(0, nextTotalH - (viewport.height - RULER_HEIGHT))
+        );
+        setScrollLeft(nextScrollL);
+        setScrollTop(nextScrollT);
+        setDragLabel({
+          x: drag.startX + 14,
+          y: drag.startY - 26,
+          text: `H ${Math.round((nextPxSec / 210) * 100)}% · V ${Math.round((nextPxSemi / 24) * 100)}%`,
+        });
+      }
+      return;
+    }
+
     if (drag.kind === 'scrub') {
       onSeek(clamp(screenXToTime(x), 0, Math.max(duration, 0.5)));
       return;
@@ -1979,6 +2077,38 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
       setDragLabel(null);
       return;
     }
+    if (drag && drag.kind === 'zoom-drag') {
+      if (!drag.hasMutated) {
+        const factor = drag.altDown ? 0.78 : 1.28;
+        const initSec = drag.startPxPerSec ?? pxPerSecond;
+        const initSemi = drag.startPxPerSemi ?? pxPerSemitone;
+        const anchorT = drag.anchorTime ?? Math.max(0, screenXToTime(drag.startX));
+        const anchorM = drag.anchorMidi ?? screenYToMidi(drag.startY);
+        const nextPxSec = clamp(initSec * factor, 60, 700);
+        const nextPxSemi = clamp(initSemi * (drag.altDown ? 0.9 : 1.1), 12, 56);
+        onZoomChange(nextPxSec, nextPxSemi);
+        const nextTotalW = Math.max(viewport.width - KEYBOARD_WIDTH, Math.ceil((duration + 1.0) * nextPxSec));
+        const nextTotalH = NUM_SEMITONES * nextPxSemi;
+        setScrollLeft(
+          clamp(
+            anchorT * nextPxSec - (drag.startX - KEYBOARD_WIDTH),
+            0,
+            Math.max(0, nextTotalW - (viewport.width - KEYBOARD_WIDTH))
+          )
+        );
+        setScrollTop(
+          clamp(
+            (MIDI_MAX - anchorM + 0.5) * nextPxSemi - (drag.startY - RULER_HEIGHT),
+            0,
+            Math.max(0, nextTotalH - (viewport.height - RULER_HEIGHT))
+          )
+        );
+      }
+      setZoomPivot(null);
+      dragRef.current = null;
+      setDragLabel(null);
+      return;
+    }
     if (drag && drag.hasMutated) {
       const labelMap: Record<DragKind, string> = {
         'move-pitch': 'Chỉnh cao độ nốt',
@@ -1996,11 +2126,13 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
         'drag-curve-node': 'Chỉnh điểm cao độ',
         'transition-smooth': 'Làm mềm chuyển nốt',
         pan: '',
+        'zoom-drag': '',
         marquee: '',
         scrub: '',
       };
       onNotesChange(notes, true, labelMap[drag.kind]);
     }
+    setZoomPivot(null);
     dragRef.current = null;
     setDragLabel(null);
   };
@@ -2009,6 +2141,29 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
     const rect = e.currentTarget.getBoundingClientRect();
     const x = e.clientX - rect.left;
     const y = e.clientY - rect.top;
+
+    // Double-click in Zoom tool resets/fits view nicely
+    if (tool === 'zoom' && x >= KEYBOARD_WIDTH && y >= RULER_HEIGHT) {
+      const fitPxSec =
+        notes.length > 0
+          ? clamp((viewport.width - KEYBOARD_WIDTH - 40) / Math.max(2.0, duration), 80, 320)
+          : 210;
+      const fitPxSemi = 24;
+      onZoomChange(fitPxSec, fitPxSemi);
+      setScrollLeft(0);
+      if (notes.length > 0) {
+        const avgMidi = notes.reduce((acc, n) => acc + n.origMidi, 0) / notes.length;
+        const nextTotalH = NUM_SEMITONES * fitPxSemi;
+        setScrollTop(
+          clamp(
+            (MIDI_MAX - avgMidi) * fitPxSemi - (viewport.height - RULER_HEIGHT) * 0.5,
+            0,
+            Math.max(0, nextTotalH - (viewport.height - RULER_HEIGHT))
+          )
+        );
+      }
+      return;
+    }
 
     // Double-click a yellow transition arc to reset glide smoothness to calm natural default (20%)
     if (tool === 'pitch') {
@@ -2058,8 +2213,34 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
   const handleWheel = (e: React.WheelEvent<HTMLCanvasElement>) => {
     if (e.ctrlKey || e.metaKey) {
       e.preventDefault();
-      const nextPxSec = clamp(pxPerSecond * (e.deltaY < 0 ? 1.12 : 0.89), 80, 580);
-      onZoomChange(nextPxSec, pxPerSemitone);
+      const rect = e.currentTarget.getBoundingClientRect();
+      const mx = Math.max(KEYBOARD_WIDTH, e.clientX - rect.left);
+      const my = Math.max(RULER_HEIGHT, e.clientY - rect.top);
+      const anchorT = Math.max(0, screenXToTime(mx));
+      const anchorM = screenYToMidi(my);
+      if (e.altKey) {
+        const nextPxSemi = clamp(pxPerSemitone * (e.deltaY < 0 ? 1.12 : 0.89), 12, 56);
+        onZoomChange(pxPerSecond, nextPxSemi);
+        const nextTotalH = NUM_SEMITONES * nextPxSemi;
+        setScrollTop(
+          clamp(
+            (MIDI_MAX - anchorM + 0.5) * nextPxSemi - (my - RULER_HEIGHT),
+            0,
+            Math.max(0, nextTotalH - (viewport.height - RULER_HEIGHT))
+          )
+        );
+      } else {
+        const nextPxSec = clamp(pxPerSecond * (e.deltaY < 0 ? 1.12 : 0.89), 60, 700);
+        onZoomChange(nextPxSec, pxPerSemitone);
+        const nextTotalW = Math.max(viewport.width - KEYBOARD_WIDTH, Math.ceil((duration + 1.0) * nextPxSec));
+        setScrollLeft(
+          clamp(
+            anchorT * nextPxSec - (mx - KEYBOARD_WIDTH),
+            0,
+            Math.max(0, nextTotalW - (viewport.width - KEYBOARD_WIDTH))
+          )
+        );
+      }
       return;
     }
     if (e.shiftKey) {
@@ -2069,6 +2250,29 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
       setScrollTop((prev) => clamp(prev + e.deltaY, 0, Math.max(0, totalHeight - (viewport.height - RULER_HEIGHT))));
     }
   };
+
+  const resetFitView = useCallback(() => {
+    const fitPxSec =
+      notes.length > 0
+        ? clamp((viewport.width - KEYBOARD_WIDTH - 40) / Math.max(2.0, duration), 80, 320)
+        : 210;
+    const fitPxSemi = 24;
+    onZoomChange(fitPxSec, fitPxSemi);
+    setScrollLeft(0);
+    if (notes.length > 0) {
+      const avgMidi = notes.reduce((acc, n) => acc + n.origMidi, 0) / notes.length;
+      const nextTotalH = NUM_SEMITONES * fitPxSemi;
+      setScrollTop(
+        clamp(
+          (MIDI_MAX - avgMidi) * fitPxSemi - (viewport.height - RULER_HEIGHT) * 0.5,
+          0,
+          Math.max(0, nextTotalH - (viewport.height - RULER_HEIGHT))
+        )
+      );
+    }
+  }, [duration, notes, onZoomChange, viewport.height, viewport.width]);
+
+  const blobKnobFrac = clamp((blobScale - 0.4) / (2.4 - 0.4), 0, 1);
 
   const showTransitionCursor =
     pointerPos !== null &&
@@ -2110,34 +2314,177 @@ export const PitchCanvas: React.FC<PitchCanvasProps> = ({
         }}
       />
 
-      {/* Compact Melodyne-style Bottom-Right Zoom Slider Pill */}
+      {/* Authentic Melodyne Bottom-Right Vertical Blob Height Rail + 2-Axis Corner Zoom Grip */}
       <div
-        className={`absolute bottom-2.5 right-3 z-20 flex items-center gap-2 rounded px-2 py-1 border text-[10px] font-mono tabular-nums ${
+        className={`absolute bottom-0 right-0 z-20 flex flex-col items-center border-l ${
           isClassic
-            ? 'border-[#b9bec8] bg-[#e6e8ec]/95 text-[#3b414d] shadow-sm'
-            : 'border-[#2f3440] bg-[#1a1c21]/92 text-[#9aa1b0]'
+            ? 'border-[#9fa4ae] bg-[#cfd2d7]'
+            : 'border-[#2a2e37] bg-[#1a1c21]'
         }`}
+        style={{ width: 20, height: 108 }}
       >
-        <span>H</span>
-        <input
-          type="range"
-          aria-label="Zoom ngang"
-          min={80}
-          max={580}
-          value={Math.round(pxPerSecond)}
-          onChange={(e) => onZoomChange(Number(e.target.value), pxPerSemitone)}
-          className="studio-slider w-16"
-        />
-        <span>V</span>
-        <input
-          type="range"
-          aria-label="Zoom dọc"
-          min={14}
-          max={42}
-          value={Math.round(pxPerSemitone)}
-          onChange={(e) => onZoomChange(pxPerSecond, Number(e.target.value))}
-          className="studio-slider w-14"
-        />
+        {/* Wavy 3-line + diamond icon */}
+        <div
+          className="flex h-6 w-full items-center justify-center cursor-ns-resize"
+          title="Độ cao nốt (kéo lên/xuống, nháy đúp để đặt lại)"
+          onDoubleClick={(e) => {
+            e.stopPropagation();
+            setBlobScale(1.0);
+          }}
+        >
+          <svg width="14" height="14" viewBox="0 0 16 16" fill="none">
+            <path
+              d="M2.5 4.2C4.3 2.5 5.8 5.9 7.8 4.2C9.5 2.7 11.2 4.2 13.5 4.2"
+              stroke={isClassic ? '#5e636d' : '#9aa1b0'}
+              strokeWidth="1.25"
+              strokeLinecap="round"
+            />
+            <path
+              d="M2.5 7.4C4.3 5.7 5.8 9.1 7.8 7.4C9.5 5.9 11.2 7.4 13.5 7.4"
+              stroke={isClassic ? '#5e636d' : '#9aa1b0'}
+              strokeWidth="1.25"
+              strokeLinecap="round"
+            />
+            <path
+              d="M2.5 10.6C4.3 8.9 5.8 12.3 7.8 10.6C9.5 9.1 11.2 10.6 13.5 10.6"
+              stroke={isClassic ? '#5e636d' : '#9aa1b0'}
+              strokeWidth="1.25"
+              strokeLinecap="round"
+            />
+            <path
+              d="M4.6 8.3L7.1 10.8L4.6 13.3L2.1 10.8Z"
+              fill={isClassic ? '#5e636d' : '#d8dde7'}
+            />
+          </svg>
+        </div>
+
+        {/* Vertical Blob Height Slider Track + Solid Round Knob */}
+        <div
+          className="relative flex flex-1 w-full items-center justify-center cursor-ns-resize touch-none"
+          title={`Độ cao nốt: ${Math.round(blobScale * 100)}% (nháy đúp để đặt lại)`}
+          onPointerDown={(e) => {
+            e.stopPropagation();
+            e.currentTarget.setPointerCapture(e.pointerId);
+            const rect = e.currentTarget.getBoundingClientRect();
+            const relY = clamp((e.clientY - rect.top - 6) / Math.max(1, rect.height - 12), 0, 1);
+            const nextScale = clamp(0.4 + (1 - relY) * 2.0, 0.4, 2.4);
+            setBlobScale(nextScale);
+            blobSliderDragRef.current = { startY: e.clientY, initScale: nextScale };
+          }}
+          onPointerMove={(e) => {
+            if (!blobSliderDragRef.current) return;
+            e.stopPropagation();
+            const rect = e.currentTarget.getBoundingClientRect();
+            const relY = clamp((e.clientY - rect.top - 6) / Math.max(1, rect.height - 12), 0, 1);
+            const nextScale = clamp(0.4 + (1 - relY) * 2.0, 0.4, 2.4);
+            setBlobScale(nextScale);
+          }}
+          onPointerUp={(e) => {
+            if (!blobSliderDragRef.current) return;
+            e.stopPropagation();
+            blobSliderDragRef.current = null;
+          }}
+          onPointerCancel={() => {
+            blobSliderDragRef.current = null;
+          }}
+          onDoubleClick={(e) => {
+            e.stopPropagation();
+            setBlobScale(1.0);
+          }}
+        >
+          <div
+            className="absolute w-[1.5px] rounded-full"
+            style={{
+              top: 6,
+              bottom: 6,
+              backgroundColor: isClassic ? '#6f747e' : '#5f6778',
+            }}
+          />
+          <div
+            className="absolute left-1/2 -translate-x-1/2 -translate-y-1/2 rounded-full transition-transform"
+            style={{
+              width: 9,
+              height: 9,
+              top: `calc(6px + (100% - 12px) * ${1 - blobKnobFrac})`,
+              backgroundColor: isClassic ? '#14171c' : '#f0f3f8',
+              boxShadow: isClassic ? '0 0 0 1px rgba(255,255,255,0.4)' : '0 0 0 1px rgba(0,0,0,0.45)',
+            }}
+          />
+        </div>
+
+        {/* Bottom-right Corner 2-Axis Zoom Grip (◄ | ▼ ►) */}
+        <div
+          className={`flex h-5 w-full items-center justify-center border-t cursor-move touch-none ${
+            isClassic
+              ? 'border-[#9fa4ae] bg-[#c7cbd1] hover:bg-[#bcc1c9]'
+              : 'border-[#2a2e37] bg-[#16181d] hover:bg-[#232730]'
+          }`}
+          title="Zoom ngang/dọc (kéo để phóng to/thu nhỏ, nháy đúp để vừa khung)"
+          onPointerDown={(e) => {
+            e.stopPropagation();
+            e.currentTarget.setPointerCapture(e.pointerId);
+            const midX = KEYBOARD_WIDTH + (viewport.width - KEYBOARD_WIDTH) * 0.5;
+            const midY = RULER_HEIGHT + (viewport.height - RULER_HEIGHT) * 0.5;
+            cornerDragRef.current = {
+              startX: e.clientX,
+              startY: e.clientY,
+              initPxSec: pxPerSecond,
+              initPxSemi: pxPerSemitone,
+              centerTime: Math.max(0, screenXToTime(midX)),
+              centerMidi: screenYToMidi(midY),
+            };
+          }}
+          onPointerMove={(e) => {
+            const cd = cornerDragRef.current;
+            if (!cd) return;
+            e.stopPropagation();
+            const dx = e.clientX - cd.startX;
+            const dy = e.clientY - cd.startY;
+            const nextPxSec = clamp(cd.initPxSec * Math.exp(dx * 0.008), 60, 700);
+            const nextPxSemi = clamp(cd.initPxSemi * Math.exp(-dy * 0.008), 12, 56);
+            onZoomChange(nextPxSec, nextPxSemi);
+            const nextTotalW = Math.max(viewport.width - KEYBOARD_WIDTH, Math.ceil((duration + 1.0) * nextPxSec));
+            const nextTotalH = NUM_SEMITONES * nextPxSemi;
+            setScrollLeft(
+              clamp(
+                cd.centerTime * nextPxSec - (viewport.width - KEYBOARD_WIDTH) * 0.5,
+                0,
+                Math.max(0, nextTotalW - (viewport.width - KEYBOARD_WIDTH))
+              )
+            );
+            setScrollTop(
+              clamp(
+                (MIDI_MAX - cd.centerMidi + 0.5) * nextPxSemi - (viewport.height - RULER_HEIGHT) * 0.5,
+                0,
+                Math.max(0, nextTotalH - (viewport.height - RULER_HEIGHT))
+              )
+            );
+          }}
+          onPointerUp={(e) => {
+            if (!cornerDragRef.current) return;
+            e.stopPropagation();
+            cornerDragRef.current = null;
+          }}
+          onPointerCancel={() => {
+            cornerDragRef.current = null;
+          }}
+          onDoubleClick={(e) => {
+            e.stopPropagation();
+            resetFitView();
+          }}
+        >
+          <svg width="16" height="16" viewBox="0 0 18 18" fill="none">
+            {/* Vertical stem with crisp white outline */}
+            <path d="M9 6.5V15" stroke={isClassic ? '#fff' : '#000'} strokeWidth="3.2" strokeLinecap="round" />
+            <path d="M9 6.5V15" stroke={isClassic ? '#111' : '#e6eaf2'} strokeWidth="1.6" strokeLinecap="round" />
+            {/* Top downward triangle */}
+            <path d="M5.5 3.2H12.5L9 7.2L5.5 3.2Z" fill={isClassic ? '#111' : '#e6eaf2'} stroke={isClassic ? '#fff' : '#000'} strokeWidth="0.9" />
+            {/* Left arrow */}
+            <path d="M5.2 6.8L1.8 9.8L5.2 12.8V6.8Z" fill={isClassic ? '#111' : '#e6eaf2'} stroke={isClassic ? '#fff' : '#000'} strokeWidth="0.8" />
+            {/* Right arrow */}
+            <path d="M12.8 6.8L16.2 9.8L12.8 12.8V6.8Z" fill={isClassic ? '#111' : '#e6eaf2'} stroke={isClassic ? '#fff' : '#000'} strokeWidth="0.8" />
+          </svg>
+        </div>
       </div>
 
       {/* Authentic Melodyne Pitch-Blob Cursor Icon */}

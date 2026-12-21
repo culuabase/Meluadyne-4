@@ -151,47 +151,98 @@ function buildWaveformPeaks(
 export function recomputeNoteSlice(
   sourceNote: PitchNote,
   splitOrigTime: number,
-  samples: Float32Array,
-  sampleRate: number
+  _samples: Float32Array,
+  _sampleRate: number
 ): [PitchNote, PitchNote] {
   const ratio =
     (splitOrigTime - sourceNote.origStart) / Math.max(0.001, sourceNote.origEnd - sourceNote.origStart);
   const clampedRatio = Math.max(0.08, Math.min(0.92, ratio));
+  const clampedOrigSplit =
+    sourceNote.origStart + (sourceNote.origEnd - sourceNote.origStart) * clampedRatio;
   const splitTimelineTime = sourceNote.start + (sourceNote.end - sourceNote.start) * clampedRatio;
 
+  const sampleContourAt = (t: number): { origDelta: number; amp: number } => {
+    const c = sourceNote.contour;
+    if (!c || c.length === 0) return { origDelta: 0, amp: 0.6 };
+    if (t <= c[0].t) return { origDelta: c[0].origDelta, amp: c[0].amp };
+    if (t >= c[c.length - 1].t) {
+      return { origDelta: c[c.length - 1].origDelta, amp: c[c.length - 1].amp };
+    }
+    for (let i = 0; i + 1 < c.length; i++) {
+      if (t >= c[i].t && t <= c[i + 1].t) {
+        const frac = (t - c[i].t) / Math.max(1e-6, c[i + 1].t - c[i].t);
+        return {
+          origDelta: c[i].origDelta + (c[i + 1].origDelta - c[i].origDelta) * frac,
+          amp: c[i].amp + (c[i + 1].amp - c[i].amp) * frac,
+        };
+      }
+    }
+    return { origDelta: c[c.length - 1].origDelta, amp: c[c.length - 1].amp };
+  };
+
+  const slicePeaks = (tStart: number, tEnd: number, buckets: number): number[] => {
+    const src = sourceNote.waveformPeaks;
+    if (!src || src.length === 0) return new Array(buckets).fill(0.6);
+    if (src.length === 1) return new Array(buckets).fill(src[0]);
+    const out: number[] = new Array(buckets);
+    for (let b = 0; b < buckets; b++) {
+      const u = buckets > 1 ? b / (buckets - 1) : 0;
+      const t = tStart + (tEnd - tStart) * u;
+      const fIdx = Math.max(0, Math.min(src.length - 1, t * (src.length - 1)));
+      const i0 = Math.floor(fIdx);
+      const i1 = Math.min(src.length - 1, i0 + 1);
+      const frac = fIdx - i0;
+      out[b] = src[i0] * (1 - frac) + src[i1] * frac;
+    }
+    return out;
+  };
+
+  const boundaryPt = sampleContourAt(clampedRatio);
+
   const makeHalf = (isLeft: boolean): PitchNote => {
-    const origStart = isLeft ? sourceNote.origStart : splitOrigTime;
-    const origEnd = isLeft ? splitOrigTime : sourceNote.origEnd;
+    const origStart = isLeft ? sourceNote.origStart : clampedOrigSplit;
+    const origEnd = isLeft ? clampedOrigSplit : sourceNote.origEnd;
     const start = isLeft ? sourceNote.start : splitTimelineTime;
     const end = isLeft ? splitTimelineTime : sourceNote.end;
+    const span = isLeft ? clampedRatio : 1 - clampedRatio;
 
-    const filtered = sourceNote.contour
-      .filter((pt) => (isLeft ? pt.t <= clampedRatio : pt.t >= clampedRatio))
+    const rawFiltered = sourceNote.contour
+      .filter((pt) => (isLeft ? pt.t < clampedRatio : pt.t > clampedRatio))
       .map((pt) => ({
-        t: isLeft ? pt.t / clampedRatio : (pt.t - clampedRatio) / (1 - clampedRatio),
+        t: isLeft ? pt.t / span : (pt.t - clampedRatio) / span,
         origDelta: pt.origDelta,
         amp: pt.amp,
       }));
 
+    if (isLeft) {
+      rawFiltered.push({ t: 1, origDelta: boundaryPt.origDelta, amp: boundaryPt.amp });
+    } else {
+      rawFiltered.unshift({ t: 0, origDelta: boundaryPt.origDelta, amp: boundaryPt.amp });
+    }
+
     const avgDelta =
-      filtered.length > 0
-        ? filtered.reduce((acc, p) => acc + p.origDelta, 0) / filtered.length
+      rawFiltered.length > 0
+        ? rawFiltered.reduce((acc, p) => acc + p.origDelta, 0) / rawFiltered.length
         : 0;
 
     const origMidi = sourceNote.origMidi + avgDelta;
     const normalizedContour: PitchContourPoint[] =
-      filtered.length >= 2
-        ? filtered.map((p) => ({
+      rawFiltered.length >= 2
+        ? rawFiltered.map((p) => ({
             t: p.t,
-            origDelta: p.origDelta - avgDelta,
+            origDelta: Math.max(-6.0, Math.min(6.0, p.origDelta - avgDelta)),
             amp: p.amp,
           }))
         : [
-            { t: 0, origDelta: 0, amp: 0.5 },
-            { t: 1, origDelta: 0, amp: 0.5 },
+            { t: 0, origDelta: 0, amp: 0.6 },
+            { t: 1, origDelta: 0, amp: 0.6 },
           ];
 
-    const buckets = Math.max(16, Math.min(72, Math.round((end - start) * 60)));
+    const buckets = Math.max(16, Math.min(72, Math.round((end - start) * 70)));
+    const waveformPeaks = isLeft
+      ? slicePeaks(0, clampedRatio, buckets)
+      : slicePeaks(clampedRatio, 1, buckets);
+
     return {
       ...sourceNote,
       id: `${sourceNote.id}_${isLeft ? 'a' : 'b'}_${Math.floor(Math.random() * 10000)}`,
@@ -202,7 +253,7 @@ export function recomputeNoteSlice(
       origMidi,
       targetMidi: sourceNote.targetMidi + avgDelta,
       contour: normalizedContour,
-      waveformPeaks: buildWaveformPeaks(samples, sampleRate, origStart, origEnd, buckets),
+      waveformPeaks,
     };
   };
 

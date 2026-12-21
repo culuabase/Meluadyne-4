@@ -9,7 +9,8 @@ constexpr float kColKeyW = 78.0f;
 constexpr float kColClefW = 30.0f;
 constexpr float kRulerW = kColTuneW + kColKeyW + kColClefW; // 130px 3-column ruler
 constexpr float kTimeRulerH = 32.0f;
-constexpr float kScrollBarSize = 11.0f;
+constexpr float kScrollBarSize = 16.0f;
+constexpr float kBlobControlH = 88.0f;
 constexpr float kMinMidiLimit = 28.0f;
 constexpr float kMaxMidiLimit = 96.0f;
 constexpr float kPi = 3.14159265358979323846f;
@@ -411,6 +412,17 @@ juce::Rectangle<float> ToneBlobAudioProcessorEditor::getEditorPlotBounds() const
     );
 }
 
+juce::Rectangle<float> ToneBlobAudioProcessorEditor::getBlobSliderRect() const noexcept {
+    const auto plot = getEditorPlotBounds();
+    const float h = std::min(kBlobControlH, std::max(0.0f, plot.getHeight()));
+    return juce::Rectangle<float>(plot.getRight(), plot.getBottom() - h, kScrollBarSize, h);
+}
+
+juce::Rectangle<float> ToneBlobAudioProcessorEditor::getCornerZoomRect() const noexcept {
+    const auto plot = getEditorPlotBounds();
+    return juce::Rectangle<float>(plot.getRight(), plot.getBottom(), kScrollBarSize, kScrollBarSize);
+}
+
 float ToneBlobAudioProcessorEditor::timeToScreenX(double sec, const juce::Rectangle<float>& plot) const noexcept {
     return plot.getX() + static_cast<float>(((sec - viewStartSec) / std::max(0.25, viewSpanSec)) * plot.getWidth());
 }
@@ -624,7 +636,7 @@ void ToneBlobAudioProcessorEditor::openMenuPopup(int menuIndex) {
         m.addItem(31, "Note Leveling Macro...");
         m.addItem(32, "Tail Vibrato Generator...");
     } else {
-        m.addItem(40, "MeLuadyne v1.2.0 (ARA2 VST3)", false);
+        m.addItem(40, "MeLuadyne v1.2.1 (ARA2 VST3)", false);
         m.addSeparator();
         m.addItem(41, "Right-click hold + drag: Tool Palette", false);
         m.addItem(42, "Double-click note: Snap to Scale", false);
@@ -1090,7 +1102,7 @@ void ToneBlobAudioProcessorEditor::drawOrganicBlobPath(juce::Path& path, float x
                                                        float gainScale,
                                                        bool flatLeft, bool flatRight) const {
     path.clear();
-    const float effMaxHalfH = (width < 22.0f) ? std::min(maxHalfH, std::max(7.0f, width * 0.55f)) : maxHalfH;
+    const float effMaxHalfH = (width < 18.0f) ? std::min(maxHalfH, std::max(10.0f, width * 0.68f)) : maxHalfH;
     const int sampleCount = std::clamp(static_cast<int>(std::round(width / 4.5f)), 12, 48);
     std::vector<float> env(static_cast<size_t>(sampleCount), 4.0f);
 
@@ -1525,7 +1537,7 @@ void ToneBlobAudioProcessorEditor::paint(juce::Graphics& g) {
     g.drawText("studio", getWidth() - 90, 0, 42, static_cast<int>(kMenuBarH), juce::Justification::centredLeft);
     g.setColour(isClassic ? juce::Colour(0xff727885) : juce::Colour(0xff6b7280));
     g.setFont(juce::Font(9.5f, juce::Font::plain));
-    g.drawText("v1.2.0", getWidth() - 48, 0, 40, static_cast<int>(kMenuBarH), juce::Justification::centredRight);
+    g.drawText("v1.2.1", getWidth() - 48, 0, 40, static_cast<int>(kMenuBarH), juce::Justification::centredRight);
 
     // 2. Main Toolbar (42px)
     g.setColour(isClassic ? juce::Colour(0xffd0d2d7) : juce::Colour(0xff1a1c21));
@@ -1997,7 +2009,7 @@ void ToneBlobAudioProcessorEditor::paint(juce::Graphics& g) {
                    plot.toNearestInt(), juce::Justification::centred);
     } else if (!src->detectedNotes.empty()) {
         const auto& notes = src->detectedNotes;
-        const float maxHalfH = std::max(14.0f, laneH * 1.18f);
+        const float maxHalfH = std::max(6.0f, laneH * 1.18f * blobScale);
 
         // Determine flat vertical seams between adjacent notes (< 0.08s gap)
         std::vector<bool> flatL(notes.size(), false);
@@ -2393,6 +2405,18 @@ void ToneBlobAudioProcessorEditor::paint(juce::Graphics& g) {
             g.drawRect(mq, 1.0f);
         }
 
+        // Subtle Melodyne Zoom crosshair anchor while dragging Zoom tool
+        if (dragKind == DragKind::ZoomDrag) {
+            const float dash[2] = { 3.0f, 3.0f };
+            g.setColour(isClassic ? juce::Colour(0x8c14181e) : juce::Colour(0xa6ffe0b2));
+            g.drawDashedLine(juce::Line<float>(plot.getX(), dragStartY, plot.getRight(), dragStartY), dash, 2, 1.0f);
+            g.drawDashedLine(juce::Line<float>(dragStartX, plot.getY(), dragStartX, plot.getBottom()), dash, 2, 1.0f);
+            g.setColour(isClassic ? juce::Colour(0xff14181e) : juce::Colour(0xffffe0b2));
+            g.fillEllipse(dragStartX - 3.2f, dragStartY - 3.2f, 6.4f, 6.4f);
+            g.setColour(isClassic ? juce::Colours::white : juce::Colour(0xff131417));
+            g.drawEllipse(dragStartX - 3.2f, dragStartY - 3.2f, 6.4f, 6.4f, 1.2f);
+        }
+
         // Live playhead cursor (prefers active in-editor preview, else Cubase host playhead)
         const int64_t prevPh = src->previewPlayheadSample.load(std::memory_order_relaxed);
         const int64_t phSample = prevPh >= 0 ? prevPh : src->lastPlayheadSample.load(std::memory_order_relaxed);
@@ -2427,11 +2451,79 @@ void ToneBlobAudioProcessorEditor::paint(juce::Graphics& g) {
         }
     }
 
-    // Bottom-right corner cap between scrollbars
-    g.setColour(isClassic ? juce::Colour(0xffcfd2d7) : juce::Colour(0xff15171c));
-    g.fillRect(plot.getRight(), plot.getBottom(), kScrollBarSize, kScrollBarSize);
-    g.setColour(isClassic ? juce::Colour(0xff9fa4ae) : juce::Colour(0xff2a2e37));
-    g.drawHorizontalLine(static_cast<int>(plot.getBottom()), railW, W);
+    // Melodyne Bottom-Right Vertical Blob Height Rail (3-wave + diamond icon + vertical knob slider)
+    {
+        const auto bs = getBlobSliderRect();
+        if (bs.getHeight() >= 48.0f) {
+            g.setColour(isClassic ? juce::Colour(0xffcfd2d7) : juce::Colour(0xff1a1c21));
+            g.fillRect(bs);
+            g.setColour(isClassic ? juce::Colour(0xff9fa4ae) : juce::Colour(0xff2a2e37));
+            g.drawVerticalLine(static_cast<int>(bs.getX()), bs.getY(), bs.getBottom());
+            g.drawHorizontalLine(static_cast<int>(bs.getY()), bs.getX(), bs.getRight());
+
+            // 3 stacked wavy lines + filled diamond blob icon
+            const float cx = bs.getCentreX();
+            const float iy = bs.getY() + 13.0f;
+            const juce::Colour iconCol = isClassic ? juce::Colour(0xff5e636d) : juce::Colour(0xff9aa1b0);
+            g.setColour(iconCol);
+            for (int row = 0; row < 3; ++row) {
+                const float ry = iy - 4.0f + static_cast<float>(row) * 3.2f;
+                juce::Path wv;
+                wv.startNewSubPath(cx - 5.2f, ry);
+                wv.cubicTo(cx - 3.2f, ry - 2.0f, cx - 1.2f, ry + 2.0f, cx + 0.6f, ry);
+                wv.cubicTo(cx + 2.2f, ry - 1.5f, cx + 3.6f, ry, cx + 5.2f, ry);
+                g.strokePath(wv, juce::PathStrokeType(1.1f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+            }
+            juce::Path dm;
+            dm.startNewSubPath(cx - 2.6f, iy + 0.4f);
+            dm.lineTo(cx - 0.3f, iy + 2.7f);
+            dm.lineTo(cx - 2.6f, iy + 5.0f);
+            dm.lineTo(cx - 4.9f, iy + 2.7f);
+            dm.closeSubPath();
+            g.setColour(isClassic ? juce::Colour(0xff5e636d) : juce::Colour(0xffd8dde7));
+            g.fillPath(dm);
+
+            // Vertical track & solid circular knob
+            const float trackTop = bs.getY() + 26.0f;
+            const float trackBot = bs.getBottom() - 8.0f;
+            g.setColour(isClassic ? juce::Colour(0xff6f747e) : juce::Colour(0xff5f6778));
+            g.drawLine(cx, trackTop, cx, trackBot, 1.4f);
+
+            const float frac = std::clamp((blobScale - 0.4f) / 2.0f, 0.0f, 1.0f);
+            const float ky = trackBot - frac * (trackBot - trackTop);
+            g.setColour(isClassic ? juce::Colour(0xff14171c) : juce::Colour(0xfff0f3f8));
+            g.fillEllipse(cx - 4.2f, ky - 4.2f, 8.4f, 8.4f);
+        }
+    }
+
+    // Bottom-right corner 2-axis Zoom Grip (◄ | ▼ ►)
+    {
+        const auto cr = getCornerZoomRect();
+        g.setColour(isClassic ? juce::Colour(0xffc7cbd1) : juce::Colour(0xff16181d));
+        g.fillRect(cr);
+        g.setColour(isClassic ? juce::Colour(0xff9fa4ae) : juce::Colour(0xff2a2e37));
+        g.drawHorizontalLine(static_cast<int>(cr.getY()), railW, W);
+        g.drawVerticalLine(static_cast<int>(cr.getX()), cr.getY(), cr.getBottom());
+
+        const float cx = cr.getCentreX();
+        const float cy = cr.getCentreY();
+        const juce::Colour fg = isClassic ? juce::Colour(0xff111111) : juce::Colour(0xffe6eaf2);
+        const juce::Colour halo = isClassic ? juce::Colour(0xffffffff) : juce::Colour(0xff000000);
+
+        g.setColour(halo);
+        g.drawLine(cx, cy - 1.5f, cx, cy + 5.2f, 3.0f);
+        g.setColour(fg);
+        g.drawLine(cx, cy - 1.5f, cx, cy + 5.2f, 1.5f);
+
+        juce::Path triTop, triL, triR;
+        triTop.addTriangle(cx - 3.0f, cy - 4.8f, cx + 3.0f, cy - 4.8f, cx, cy - 1.0f);
+        triL.addTriangle(cx - 2.6f, cy - 1.2f, cx - 5.8f, cy + 1.4f, cx - 2.6f, cy + 4.0f);
+        triR.addTriangle(cx + 2.6f, cy - 1.2f, cx + 5.8f, cy + 1.4f, cx + 2.6f, cy + 4.0f);
+        g.setColour(fg);
+        g.fillPath(triTop);
+        g.fillPath(triL);
+        g.fillPath(triR);
+    }
 
     // Floating Drag Tooltip
     if (showDragTooltip && dragTooltipText.isNotEmpty()) {
@@ -2517,8 +2609,9 @@ void ToneBlobAudioProcessorEditor::resized() {
     const auto plot = getEditorPlotBounds();
     hScrollBar.setBounds(static_cast<int>(plot.getX()), static_cast<int>(plot.getBottom()),
                          static_cast<int>(plot.getWidth()), static_cast<int>(kScrollBarSize));
+    const float vScrollH = std::max(0.0f, plot.getHeight() - kBlobControlH);
     vScrollBar.setBounds(static_cast<int>(plot.getRight()), static_cast<int>(plot.getY()),
-                         static_cast<int>(kScrollBarSize), static_cast<int>(plot.getHeight()));
+                         static_cast<int>(kScrollBarSize), static_cast<int>(vScrollH));
     updateScrollBars();
 }
 
@@ -2538,7 +2631,12 @@ void ToneBlobAudioProcessorEditor::mouseMove(const juce::MouseEvent& e) {
         hoveredTransitionIndex = -1;
         hoverSplitNote = -1;
         hoverSplitX = -1.0f;
-        setMouseCursor(juce::MouseCursor::NormalCursor);
+        if (getBlobSliderRect().contains(e.position))
+            setMouseCursor(juce::MouseCursor::UpDownResizeCursor);
+        else if (getCornerZoomRect().contains(e.position))
+            setMouseCursor(juce::MouseCursor::DraggingHandCursor);
+        else
+            setMouseCursor(juce::MouseCursor::NormalCursor);
         if (hadHover) repaint();
         return;
     }
@@ -2716,6 +2814,40 @@ void ToneBlobAudioProcessorEditor::mouseDown(const juce::MouseEvent& e) {
         }
     }
 
+    // Bottom-right Melodyne Blob Height Slider
+    {
+        const auto bs = getBlobSliderRect();
+        if (bs.contains(e.position)) {
+            const float trackTop = bs.getY() + 26.0f;
+            const float trackBot = bs.getBottom() - 8.0f;
+            if (e.position.y >= trackTop - 6.0f) {
+                const float frac = std::clamp((trackBot - e.position.y) / std::max(1.0f, trackBot - trackTop), 0.0f, 1.0f);
+                blobScale = std::clamp(0.4f + frac * 2.0f, 0.4f, 2.4f);
+            }
+            dragKind = DragKind::BlobScaleDrag;
+            dragStartY = e.position.y;
+            dragInitBlobScale = blobScale;
+            repaint();
+            return;
+        }
+    }
+
+    // Bottom-right Corner 2-axis Zoom Grip (◄ | ▼ ►)
+    if (getCornerZoomRect().contains(e.position)) {
+        const auto plotC = getEditorPlotBounds();
+        dragKind = DragKind::CornerZoom;
+        dragStartX = e.position.x;
+        dragStartY = e.position.y;
+        dragCurrX = e.position.x;
+        dragCurrY = e.position.y;
+        dragInitViewSpan = viewSpanSec;
+        dragInitViewMinMidi = viewMinMidi;
+        dragInitViewMaxMidi = viewMaxMidi;
+        zoomAnchorTime = std::max(0.0, screenXToTime(plotC.getCentreX(), plotC));
+        zoomAnchorMidi = screenYToMidi(plotC.getCentreY(), plotC);
+        return;
+    }
+
     auto* src = getPrimaryARASource();
     if (!src) return;
     const auto plot = getEditorPlotBounds();
@@ -2729,8 +2861,16 @@ void ToneBlobAudioProcessorEditor::mouseDown(const juce::MouseEvent& e) {
     showDragTooltip = false;
 
     if (activeTool == ToolMode::Zoom) {
-        viewSpanSec = std::clamp(viewSpanSec * (e.mods.isAltDown() ? 1.35 : 0.72), 1.2, 120.0);
-        updateScrollBars(); repaint(); return;
+        dragKind = DragKind::ZoomDrag;
+        dragInitViewSpan = viewSpanSec;
+        dragInitViewMinMidi = viewMinMidi;
+        dragInitViewMaxMidi = viewMaxMidi;
+        zoomAnchorTime = std::max(0.0, screenXToTime(e.position.x, plot));
+        zoomAnchorMidi = screenYToMidi(e.position.y, plot);
+        zoomDidDrag = false;
+        zoomAltDown = e.mods.isAltDown();
+        repaint();
+        return;
     }
     if (activeTool == ToolMode::Pan || e.mods.isMiddleButtonDown()) {
         dragKind = DragKind::Pan;
@@ -2836,13 +2976,70 @@ void ToneBlobAudioProcessorEditor::mouseDown(const juce::MouseEvent& e) {
         if (activeTool == ToolMode::Split) {
             const float x1 = timeToScreenX(static_cast<double>(b.startSample) / sr, plot);
             const float x2 = timeToScreenX(static_cast<double>(b.endSample) / sr, plot);
-            const float frac = std::clamp((e.position.x - x1) / std::max(1.0f, x2 - x1), 0.12f, 0.88f);
+            const float frac = std::clamp((e.position.x - x1) / std::max(1.0f, x2 - x1), 0.10f, 0.90f);
             pushUndo();
-            toneblob::NoteBlob right = b;
+
+            auto sampleVec = [](const std::vector<float>& v, float t, float fallback) -> float {
+                if (v.empty()) return fallback;
+                if (v.size() == 1) return v[0];
+                const float f = std::clamp(t, 0.0f, 1.0f) * static_cast<float>(v.size() - 1);
+                const size_t i0 = static_cast<size_t>(f);
+                const size_t i1 = std::min(v.size() - 1, i0 + 1);
+                const float u = f - static_cast<float>(i0);
+                return v[i0] * (1.0f - u) + v[i1] * u;
+            };
+            auto sliceVec = [&](const std::vector<float>& v, float t0, float t1, int outCount, float fallback) {
+                std::vector<float> out(static_cast<size_t>(outCount));
+                for (int k = 0; k < outCount; ++k) {
+                    const float u = outCount > 1 ? static_cast<float>(k) / static_cast<float>(outCount - 1) : 0.0f;
+                    out[static_cast<size_t>(k)] = sampleVec(v, t0 + (t1 - t0) * u, fallback);
+                }
+                return out;
+            };
+
             const int64_t splitSample = b.startSample + static_cast<int64_t>(static_cast<double>(b.endSample - b.startSample) * frac);
+            const int64_t origSplit = b.origStartSample + static_cast<int64_t>(static_cast<double>(b.origEndSample - b.origStartSample) * frac);
+
+            const int leftPeakN = std::clamp(static_cast<int>(std::round(static_cast<float>(std::max<size_t>(16, b.envPeaks.size())) * frac)), 16, 48);
+            const int rightPeakN = std::clamp(static_cast<int>(std::round(static_cast<float>(std::max<size_t>(16, b.envPeaks.size())) * (1.0f - frac))), 16, 48);
+            const int leftContN = std::clamp(static_cast<int>(std::round(static_cast<float>(std::max<size_t>(16, b.contour.size())) * frac)), 12, 200);
+            const int rightContN = std::clamp(static_cast<int>(std::round(static_cast<float>(std::max<size_t>(16, b.contour.size())) * (1.0f - frac))), 12, 200);
+
+            const auto origPeaks = b.envPeaks;
+            const auto origContour = b.contour;
+            const auto leftPeaks = sliceVec(origPeaks, 0.0f, frac, leftPeakN, 0.6f);
+            const auto rightPeaks = sliceVec(origPeaks, frac, 1.0f, rightPeakN, 0.6f);
+            auto leftCont = sliceVec(origContour, 0.0f, frac, leftContN, 0.0f);
+            auto rightCont = sliceVec(origContour, frac, 1.0f, rightContN, 0.0f);
+
+            auto meanOf = [](const std::vector<float>& v) -> float {
+                if (v.empty()) return 0.0f;
+                float s = 0.0f;
+                for (float x : v) s += x;
+                return s / static_cast<float>(v.size());
+            };
+            const float leftAvg = meanOf(leftCont);
+            const float rightAvg = meanOf(rightCont);
+            for (float& v : leftCont) v = std::clamp(v - leftAvg, -6.0f, 6.0f);
+            for (float& v : rightCont) v = std::clamp(v - rightAvg, -6.0f, 6.0f);
+
+            toneblob::NoteBlob right = b;
             b.endSample = splitSample;
+            b.origEndSample = origSplit;
+            b.origMidi += leftAvg;
+            b.targetMidi += leftAvg;
+            b.envPeaks = leftPeaks;
+            b.contour = std::move(leftCont);
+            b.customCurve.clear();
+
             right.startSample = splitSample;
+            right.origStartSample = origSplit;
+            right.origMidi += rightAvg;
+            right.targetMidi += rightAvg;
+            right.envPeaks = rightPeaks;
+            right.contour = std::move(rightCont);
             right.customCurve.clear();
+
             src->detectedNotes.insert(src->detectedNotes.begin() + hitIdx + 1, right);
             voviousNoteIndex = -1;
             hoveredVoviousHandle = VoviousHandle::None;
@@ -2898,6 +3095,47 @@ void ToneBlobAudioProcessorEditor::mouseDrag(const juce::MouseEvent& e) {
     if (!src || dragKind == DragKind::None) return;
     const auto plot = getEditorPlotBounds();
     const double sr = std::max(8000.0, src->getSampleRate());
+
+    if (dragKind == DragKind::BlobScaleDrag) {
+        const auto bs = getBlobSliderRect();
+        const float trackTop = bs.getY() + 26.0f;
+        const float trackBot = bs.getBottom() - 8.0f;
+        const float frac = std::clamp((trackBot - e.position.y) / std::max(1.0f, trackBot - trackTop), 0.0f, 1.0f);
+        blobScale = std::clamp(0.4f + frac * 2.0f, 0.4f, 2.4f);
+        repaint();
+        return;
+    }
+
+    if (dragKind == DragKind::ZoomDrag || dragKind == DragKind::CornerZoom) {
+        const float dx = e.position.x - dragStartX;
+        const float dy = dragStartY - e.position.y;
+        if (dragKind == DragKind::ZoomDrag && std::hypot(dx, dy) < 4.0f) return;
+        if (dragKind == DragKind::ZoomDrag) zoomDidDrag = true;
+
+        const double totalSec = std::max(2.0, static_cast<double>(src->getSampleCount()) / sr);
+        const double nextSpan = std::clamp(dragInitViewSpan * std::exp(-static_cast<double>(dx) * 0.008), 1.0, totalSec);
+        const float initVSpan = std::max(4.0f, dragInitViewMaxMidi - dragInitViewMinMidi);
+        const float nextVSpan = std::clamp(initVSpan * std::exp(-dy * 0.008f), 8.0f, kMaxMidiLimit - kMinMidiLimit);
+
+        const double anchorFracX = (dragKind == DragKind::ZoomDrag)
+            ? std::clamp(static_cast<double>(dragStartX - plot.getX()) / std::max(1.0, static_cast<double>(plot.getWidth())), 0.0, 1.0)
+            : 0.5;
+        const float anchorFracY = (dragKind == DragKind::ZoomDrag)
+            ? std::clamp((plot.getBottom() - dragStartY) / std::max(1.0f, plot.getHeight()), 0.0f, 1.0f)
+            : 0.5f;
+
+        viewSpanSec = nextSpan;
+        viewStartSec = std::clamp(zoomAnchorTime - anchorFracX * nextSpan, 0.0, std::max(0.0, totalSec - nextSpan));
+        viewMinMidi = std::clamp(zoomAnchorMidi - anchorFracY * nextVSpan, kMinMidiLimit, kMaxMidiLimit - nextVSpan);
+        viewMaxMidi = viewMinMidi + nextVSpan;
+
+        showDragTooltip = true;
+        dragTooltipText = "H " + juce::String(static_cast<int>(std::round((6.5 / nextSpan) * 100.0)))
+                        + "% · V " + juce::String(static_cast<int>(std::round((26.0f / nextVSpan) * 100.0f))) + "%";
+        updateScrollBars();
+        repaint();
+        return;
+    }
 
     if (dragKind == DragKind::Pan) {
         const double dxSec = (static_cast<double>(dragStartX - e.position.x) / std::max(1.0, static_cast<double>(plot.getWidth()))) * viewSpanSec;
@@ -3078,19 +3316,55 @@ void ToneBlobAudioProcessorEditor::mouseUp(const juce::MouseEvent& e) {
         drawStroke.clear();
     }
 
+    if (dragKind == DragKind::ZoomDrag && !zoomDidDrag) {
+        if (auto* src = getPrimaryARASource()) {
+            const auto plot = getEditorPlotBounds();
+            const double sr = std::max(8000.0, src->getSampleRate());
+            const double totalSec = std::max(2.0, static_cast<double>(src->getSampleCount()) / sr);
+            const double factorX = zoomAltDown ? 1.32 : 0.74;
+            const float factorY = zoomAltDown ? 1.15f : 0.87f;
+            const double nextSpan = std::clamp(dragInitViewSpan * factorX, 1.0, totalSec);
+            const float initVSpan = std::max(4.0f, dragInitViewMaxMidi - dragInitViewMinMidi);
+            const float nextVSpan = std::clamp(initVSpan * factorY, 8.0f, kMaxMidiLimit - kMinMidiLimit);
+            const double anchorFracX = std::clamp(static_cast<double>(dragStartX - plot.getX()) / std::max(1.0, static_cast<double>(plot.getWidth())), 0.0, 1.0);
+            const float anchorFracY = std::clamp((plot.getBottom() - dragStartY) / std::max(1.0f, plot.getHeight()), 0.0f, 1.0f);
+            viewSpanSec = nextSpan;
+            viewStartSec = std::clamp(zoomAnchorTime - anchorFracX * nextSpan, 0.0, std::max(0.0, totalSec - nextSpan));
+            viewMinMidi = std::clamp(zoomAnchorMidi - anchorFracY * nextVSpan, kMinMidiLimit, kMaxMidiLimit - nextVSpan);
+            viewMaxMidi = viewMinMidi + nextVSpan;
+            updateScrollBars();
+        }
+    }
+
     dragKind = DragKind::None;
     dragNoteIndex = -1;
     activeVoviousHandle = VoviousHandle::None;
     dragInitNotes.clear();
+    zoomDidDrag = false;
     showDragTooltip = false;
     setMouseCursor(getActiveToolCursor());
     repaint();
 }
 
 void ToneBlobAudioProcessorEditor::mouseDoubleClick(const juce::MouseEvent& e) {
+    if (getBlobSliderRect().contains(e.position)) {
+        blobScale = 1.0f;
+        repaint();
+        return;
+    }
+    if (getCornerZoomRect().contains(e.position)) {
+        fitViewToClip();
+        repaint();
+        return;
+    }
     auto* src = getPrimaryARASource();
     if (!src) return;
     const auto plot = getEditorPlotBounds();
+    if (activeTool == ToolMode::Zoom && plot.contains(e.position)) {
+        fitViewToClip();
+        repaint();
+        return;
+    }
     const double sr = std::max(8000.0, src->getSampleRate());
     const auto params = audioProcessor.readPitchParams();
 
@@ -3147,7 +3421,7 @@ void ToneBlobAudioProcessorEditor::mouseDoubleClick(const juce::MouseEvent& e) {
         } else {
             const double clickSec = std::max(0.0, screenXToTime(e.position.x, plot));
             const int64_t startSamp = static_cast<int64_t>(clickSec * sr);
-            int64_t endSamp = static_cast<int64_t>(src->getSampleLength());
+            int64_t endSamp = static_cast<int64_t>(src->getSampleCount());
             if (!src->detectedNotes.empty()) {
                 endSamp = std::max(endSamp, src->detectedNotes.back().endSample);
             }
@@ -3163,13 +3437,23 @@ void ToneBlobAudioProcessorEditor::mouseDoubleClick(const juce::MouseEvent& e) {
 
 void ToneBlobAudioProcessorEditor::mouseWheelMove(const juce::MouseEvent& e, const juce::MouseWheelDetails& wheel) {
     if (e.mods.isCommandDown() || e.mods.isCtrlDown()) {
+        const auto plot = getEditorPlotBounds();
         if (e.mods.isAltDown()) {
-            const float mid = 0.5f * (viewMinMidi + viewMaxMidi);
-            const float halfSpan = std::clamp((viewMaxMidi - viewMinMidi) * 0.5f * (wheel.deltaY > 0.0f ? 0.85f : 1.18f), 4.5f, 30.0f);
-            viewMinMidi = std::max(kMinMidiLimit, mid - halfSpan);
-            viewMaxMidi = std::min(kMaxMidiLimit, mid + halfSpan);
+            const float anchorM = screenYToMidi(std::clamp(e.position.y, plot.getY(), plot.getBottom()), plot);
+            const float anchorFracY = std::clamp((plot.getBottom() - e.position.y) / std::max(1.0f, plot.getHeight()), 0.0f, 1.0f);
+            const float nextVSpan = std::clamp((viewMaxMidi - viewMinMidi) * (wheel.deltaY > 0.0f ? 0.85f : 1.18f), 8.0f, kMaxMidiLimit - kMinMidiLimit);
+            viewMinMidi = std::clamp(anchorM - anchorFracY * nextVSpan, kMinMidiLimit, kMaxMidiLimit - nextVSpan);
+            viewMaxMidi = viewMinMidi + nextVSpan;
         } else {
-            viewSpanSec = std::clamp(viewSpanSec * (wheel.deltaY > 0.0f ? 0.80 : 1.25), 1.2, 120.0);
+            double totalSec = 120.0;
+            if (auto* src = getPrimaryARASource()) {
+                totalSec = std::max(2.0, static_cast<double>(src->getSampleCount()) / std::max(8000.0, src->getSampleRate()));
+            }
+            const double anchorT = std::max(0.0, screenXToTime(std::clamp(e.position.x, plot.getX(), plot.getRight()), plot));
+            const double anchorFracX = std::clamp(static_cast<double>(e.position.x - plot.getX()) / std::max(1.0, static_cast<double>(plot.getWidth())), 0.0, 1.0);
+            const double nextSpan = std::clamp(viewSpanSec * (wheel.deltaY > 0.0f ? 0.80 : 1.25), 1.0, totalSec);
+            viewSpanSec = nextSpan;
+            viewStartSec = std::clamp(anchorT - anchorFracX * nextSpan, 0.0, std::max(0.0, totalSec - nextSpan));
         }
     } else if (e.mods.isShiftDown() || std::abs(wheel.deltaX) > std::abs(wheel.deltaY)) {
         const float d = std::abs(wheel.deltaX) > std::abs(wheel.deltaY) ? -wheel.deltaX : -wheel.deltaY;
